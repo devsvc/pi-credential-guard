@@ -3,3 +3,5 @@
 *.ts text eol=lf
 *.json text eol=lf
 *.md text eol=lf
+# 工作流也用 LF：Windows 上用 autocrlf 检出 CRLF 时，run: 块里的 CR 会让 runner 上的 bash 报错
+*.yml text eol=lf
