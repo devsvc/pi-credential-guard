@@ -67,10 +67,23 @@ jobs:
       - name: Publish
         if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry-run) }}
         run: |
+          set -o pipefail
+          name="$(node -p "require('./package.json').name")"
+          version="$(node -p "require('./package.json').version")"
+
           # 已发布的版本不重复发：直接失败，避免 tag 重打时误覆盖
-          published="$(npm view "$(node -p "require('./package.json').name")@$(node -p "require('./package.json').version")" version 2>/dev/null || true)"
+          published="$(npm view "$name@$version" version 2>/dev/null || true)"
           if [ -n "$published" ]; then
-            echo "::error::$(node -p "require('./package.json').name")@$published 已经在 npmjs 上，跳过发布"
+            echo "::error title=already published::$name@$published 已经在 npmjs 上，跳过发布"
             exit 1
           fi
-          npm publish --provenance --access public --tag latest
+
+          if npm publish --provenance --access public --tag latest 2>&1 | tee publish.log; then
+            echo "发布成功：$name@$version"
+          else
+            # Actions 的日志接口需要鉴权，把关键行做成 annotation（公开可读）：
+            # 否则这里挂了只能靠人看 UI 才知道原因。
+            detail="$(grep -v '^npm notice' publish.log | tail -15 | tr '\n' ' ' | sed 's/%/%25/g')"
+            echo "::error title=npm publish 失败::$detail"
+            exit 1
+          fi
