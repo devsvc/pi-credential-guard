@@ -1,0 +1,190 @@
+#!/usr/bin/env bash
+# secret-guard 安装脚本（幂等，可重复执行；重复执行是"替换"而不是"追加"）
+#
+# 用法：
+#   bash scripts/install.sh
+#   bash scripts/install.sh --link                       # 安装副本做成指向仓库的链接（开发用）
+#   PI_AGENT_DIR=/path/to/agent-dir bash scripts/install.sh
+#   SECRET_GUARD_EXTRA_TARGETS="$HOME/.other/AGENTS.md" bash scripts/install.sh
+#
+# 做三件事：
+#   1. 扩展 → <agent-dir>/extensions/secret-guard.ts（已有不同版本先备份）
+#      --link 时改为软链接（无权限则硬链接），改仓库即生效，不用重跑
+#   2. 规约 → 各 agent 的全局指令文件，写入带标记的块，重复执行只替换该块
+#   3. deny → 合并进 ~/.claude/settings.json（保留已有配置、自动去重、改前备份）
+#
+# 卸载：bash scripts/uninstall.sh
+
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+AGENT_DIR="${PI_AGENT_DIR:-$HOME/.pi/agent}"
+STAMP="$(date +%Y%m%d-%H%M%S)"
+BEGIN="<!-- secret-guard:begin v1 -->"
+END="<!-- secret-guard:end -->"
+
+say() { printf '%s\n' "$*"; }
+warn() { printf '警告: %s\n' "$*" >&2; }
+
+# ── 运行时自检：Windows 上的 bash 可能是 WSL 而不是 Git Bash ──────────────
+# WSL 的 $HOME 是 /home/<user>，装进去的文件 Windows 上的 agent 读不到。
+if [ -n "${WSL_DISTRO_NAME:-}" ] || grep -qi microsoft /proc/version 2>/dev/null; then
+	warn "当前是 WSL 的 bash（不是 Git Bash/MSYS），把文件写到 /home/<user> 下 Windows 上的 agent 读不到。"
+	warn "正确做法：在 PowerShell 里执行"
+	warn '  & "C:\Program Files\Git\bin\bash.exe" "<本包>\scripts\install.sh"'
+	warn "或者显式指定 Windows 的 home：HOME=/mnt/c/Users/<你> bash scripts/install.sh"
+	if [ "${SECRET_GUARD_ALLOW_WSL:-0}" != "1" ]; then
+		warn "已中止。确实要装在 WSL 里请设 SECRET_GUARD_ALLOW_WSL=1"
+		exit 1
+	fi
+	warn "已按 SECRET_GUARD_ALLOW_WSL=1 继续，目标目录：$AGENT_DIR"
+fi
+say "运行环境: $(uname -s) | HOME=$HOME | agent 目录=$AGENT_DIR"
+
+# 规约块：配置文件本体 + 首尾标记，标记让"重复安装"变成"替换"
+BLOCK="$(mktemp)"
+trap 'rm -f "$BLOCK"' EXIT
+{ printf '%s\n' "$BEGIN"; cat "$HERE/config/global-rules.md"; printf '%s\n' "$END"; } >"$BLOCK"
+
+# 默认目标：各 agent 的全局指令文件（文件不存在会自动创建）
+TARGETS=(
+	"$AGENT_DIR/AGENTS.md"
+	"$HOME/.codex/AGENTS.md"
+	"$HOME/.config/opencode/AGENTS.md"
+	"$HOME/.claude/CLAUDE.md"
+)
+if [ -n "${SECRET_GUARD_EXTRA_TARGETS:-}" ]; then
+	# shellcheck disable=SC2206
+	TARGETS+=($SECRET_GUARD_EXTRA_TARGETS)
+fi
+
+# ── 1. 扩展 ────────────────────────────────────────────────────────────────
+mkdir -p "$AGENT_DIR/extensions"
+TARGET="$AGENT_DIR/extensions/secret-guard.ts"
+SOURCE="$HERE/extensions/secret-guard.ts"
+
+# --link：把安装副本做成指向仓库的链接（开发时用，改仓库即生效）
+LINK_MODE=0
+case " ${SECRET_GUARD_LINK:-} ${*:-} " in
+	*" --link "* | *" 1 "*) LINK_MODE=1 ;;
+esac
+
+if [ "$LINK_MODE" = "1" ]; then
+	# 已有链接且指向同一个源，直接跳过
+	if [ -e "$TARGET" ] && [ "$TARGET" -ef "$SOURCE" ]; then
+		if [ -L "$TARGET" ] || [ "$(ls -i "$TARGET" 2>/dev/null | cut -d' ' -f1)" = "$(ls -i "$SOURCE" 2>/dev/null | cut -d' ' -f1)" ]; then
+			say "✅ 扩展已链向仓库（未变）: $TARGET -> $SOURCE"
+		else
+			say "✅ 扩展: $TARGET"
+		fi
+		LINK_DONE=1
+	fi
+	if [ "${LINK_DONE:-0}" != "1" ]; then
+		# 备份旧的实物文件（内容已相同的副本不必再备份；链接本身不备份）
+		if [ -f "$TARGET" ] && [ ! -L "$TARGET" ] && ! cmp -s "$SOURCE" "$TARGET"; then
+			cp "$TARGET" "$TARGET.bak-$STAMP"
+			say "ℹ️  旧副本已备份为 $(basename "$TARGET").bak-$STAMP"
+		fi
+		rm -f "$TARGET"
+		# 注意：MSYS/Git Bash 的 `ln -s` 在无权限时不会报错，而是**复制一份**。
+		# 所以不能只看返回值，必须用 `-ef`（同一个文件）确认链接真的建成了。
+		LINK_KIND=""
+		if ln -s "$SOURCE" "$TARGET" 2>/dev/null && [ "$TARGET" -ef "$SOURCE" ]; then
+			LINK_KIND="软链接"
+		else
+			rm -f "$TARGET"
+			if ln "$SOURCE" "$TARGET" 2>/dev/null && [ "$TARGET" -ef "$SOURCE" ]; then
+				LINK_KIND="硬链接"
+			fi
+		fi
+		if [ -n "$LINK_KIND" ]; then
+			say "✅ 扩展（$LINK_KIND，改仓库即生效）: $TARGET -> $SOURCE"
+		else
+			rm -f "$TARGET"
+			warn "创建链接失败，改为复制（改仓库后需重跑本脚本）"
+			cp "$SOURCE" "$TARGET"
+			say "✅ 扩展: $TARGET"
+		fi
+	fi
+else
+	if [ -f "$TARGET" ] && [ ! "$TARGET" -ef "$SOURCE" ] && ! cmp -s "$SOURCE" "$TARGET"; then
+		cp "$TARGET" "$TARGET.bak-$STAMP"
+		warn "已存在不同的 secret-guard.ts，旧文件备份为 $(basename "$TARGET").bak-$STAMP"
+	fi
+	cp "$SOURCE" "$TARGET"
+	say "✅ 扩展: $TARGET"
+fi
+
+# ── 2. 规约块 ──────────────────────────────────────────────────────────────
+for f in "${TARGETS[@]}"; do
+	mkdir -p "$(dirname "$f")"
+	if [ -f "$f" ] && grep -qF "$BEGIN" "$f"; then
+		# 替换已有的块（升级路径）：删除 BEGIN..END 之间的内容再插入新块
+		TMP="$(mktemp)"
+		awk -v b="$BEGIN" -v e="$END" -v blk="$BLOCK" '
+			$0 == b { while ((getline line < blk) > 0) print line; skip = 1; next }
+			$0 == e { skip = 0; next }
+			!skip { print }
+		' "$f" >"$TMP"
+		mv "$TMP" "$f"
+		say "↻ 规约块已更新: $f"
+	elif [ -f "$f" ] && grep -qF "# 全局凭据使用规约" "$f"; then
+		# 旧版安装（无标记）—— 不重复写入，交给用户决定
+		warn "$f 里有不带标记的旧规约，已跳过；删掉那一节后重跑可升级为带标记版本"
+	else
+		if [ -f "$f" ] && [ -s "$f" ]; then printf '\n' >>"$f"; fi
+		cat "$BLOCK" >>"$f"
+		say "✅ 规约已写入: $f"
+	fi
+done
+
+# ── 3. Claude Code deny 规则（合并）───────────────────────────────────────
+CLAUDE_SETTINGS="$HOME/.claude/settings.json"
+if [ ! -d "$HOME/.claude" ]; then
+	say "ℹ️  未发现 ~/.claude，跳过 Claude Code deny 规则"
+elif ! command -v node >/dev/null 2>&1; then
+	warn "没有 node，跳过 deny 规则合并；可手动把 config/claude-deny.json 合进 $CLAUDE_SETTINGS"
+else
+	node - "$CLAUDE_SETTINGS" "$HERE/config/claude-deny.json" "$STAMP" <<'NODE'
+const fs = require("node:fs");
+const { dirname } = require("node:path");
+const [settingsPath, fragmentPath, stamp] = process.argv.slice(2);
+const fragment = JSON.parse(fs.readFileSync(fragmentPath, "utf8"));
+let settings = {};
+if (fs.existsSync(settingsPath)) {
+	const raw = fs.readFileSync(settingsPath, "utf8").trim();
+	if (raw) {
+		try {
+			settings = JSON.parse(raw);
+		} catch (error) {
+			console.error(`警告: ${settingsPath} 不是合法 JSON，未修改（${error.message}）`);
+			process.exit(0);
+		}
+		fs.writeFileSync(`${settingsPath}.bak-${stamp}`, `${raw}\n`);
+	}
+}
+settings.permissions = settings.permissions ?? {};
+const deny = Array.isArray(settings.permissions.deny) ? settings.permissions.deny : [];
+const missing = fragment.permissions.deny.filter((rule) => !deny.includes(rule));
+settings.permissions.deny = [...deny, ...missing];
+fs.mkdirSync(dirname(settingsPath), { recursive: true });
+fs.writeFileSync(settingsPath, `${JSON.stringify(settings, null, 2)}\n`);
+console.log(`✅ Claude Code deny: 新增 ${missing.length} 条，共 ${settings.permissions.deny.length} 条`);
+NODE
+fi
+
+# ── 4. 后续步骤 ────────────────────────────────────────────────────────────
+cat <<'DONE'
+
+────────────────────────────────────────────
+安装完成。接下来必须手工做的：
+
+1) 重启 pi / ThinkRail / Codex / opencode（扩展只在进程启动时加载），
+   新会话里执行 /secret-guard，确认它是"生效中"并报出凭据值数量。
+2) 自检（不依赖任何项目，自己造临时 fixture）：
+   node --experimental-strip-types <本包>/tests/self-test.ts
+3) 各项目自己准备 .env；扩展会在"当前目录向上 3 层"内查找 .env。
+4) 已泄露过的凭据不会因为装了护栏变安全 —— 该轮换的仍然要轮换。
+5) Windows 上确认刚才是 Git Bash 而不是 WSL：输出的路径应是 /c/Users/... 而不是 /mnt/c/...
+────────────────────────────────────────────
+DONE

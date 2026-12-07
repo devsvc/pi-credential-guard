@@ -1,0 +1,112 @@
+# pi-secret-guard
+
+**让凭据进不了 agent 的上下文。**
+
+一个 [pi](https://github.com/earendil-works/pi) 扩展 + 一组各 agent 通用的使用规约。起因很具体：让 agent 帮忙调接口时，它为了"看看有哪些配置项"，直接 `cat .env` 把密码打进对话，又抄进了临时脚本 —— 这类手滑靠自觉防不住，于是改成机器强制。
+
+装上以后：
+
+- `cat .env`、`head .env`、`base64 .env`、`read .env` 会被**拦下**，并给出"只看键名"的替代做法；
+- `env`、`printenv`、裸 `set`、`export -p`、`Get-ChildItem Env:` 这类**整份打印环境变量**会被拦；
+- 工具参数里出现 `.env` 或环境变量里的**凭据明文**（抄进命令、写进文件）会被拦；
+- 把凭据变量**重定向/tee 落到文件**会被拦；
+- 任何工具输出里出现的凭据值会被**脱敏成 `***`**（在写入会话记录之前完成）。
+
+同时它刻意**不挡**正确姿势：`set -a; source .env; set +a`、`$VAR` / `$env:VAR` 单变量引用、`env | cut -d= -f1`、`set -e`、`env VAR=1 cmd`。
+
+## 它保护什么
+
+**凭据文件**（读取、`cat`/`head`/`tail`/`base64`/`strings` 整份打印、写入都拦）：
+`.env`、`.env.*`、`.session`、`auth.json`、`id_rsa`/`id_ed25519`、`*.pem`/`*.key`/`*.p12`、`.netrc`、`.npmrc`、`.pypirc`、`.git-credentials`、pi 的 `sessions/**`、`/proc/<pid>/environ`。
+
+**环境变量**：键名里凭据词是独立一段（`FOO_PASSWORD`、`OPENAI_API_KEY`、`AWS_SECRET_ACCESS_KEY`）或粘连/驼峰结尾（`XXXTOKEN`、`myToken`、`awsSecretKey`）。
+
+**输出脱敏**：`.env` 与 `process.env` 里的凭据值出现在任何工具输出里都变成 `***`（含 `structuredContent`）。因为挂在 pi 的工具分发层，`bash`/`read`/`write` 之外的 MCP 工具、扩展工具的调用同样经过它。
+
+## 安装
+
+### 方式一：装到本机（推荐，同时覆盖 pi 与 ThinkRail）
+
+```bash
+git clone <this-repo> ~/pi-secret-guard
+bash ~/pi-secret-guard/scripts/install.sh
+# 重启 pi / ThinkRail 后生效，新会话里执行 /secret-guard 验证
+```
+
+`install.sh` 做三件事，可重复执行（第二次是**替换**而不是追加）：
+
+| 步骤 | 目标 | 行为 |
+|---|---|---|
+| 扩展 | `${PI_AGENT_DIR:-~/.pi/agent}/extensions/secret-guard.ts` | 复制（或 `--link` 建链接）；已有不同版本先备份 `.bak-<时间戳>` |
+| 规约 | `~/.pi/agent/AGENTS.md`、`~/.codex/AGENTS.md`、`~/.config/opencode/AGENTS.md`、`~/.claude/CLAUDE.md` | 以 `<!-- secret-guard:begin v1 -->` … `<!-- secret-guard:end -->` 包裹写入，已有该块则原位替换 |
+| deny | `~/.claude/settings.json` | 只合并 `permissions.deny`：保留已有键与规则、去重、改前备份 |
+
+参数：`PI_AGENT_DIR=<agent 目录>`、`SECRET_GUARD_EXTRA_TARGETS="<额外的指令文件>"`、`install.sh --link`（把安装副本做成指向仓库的链接，改仓库即生效）。
+
+> **开发时用 `--link`**：仓库是唯一真实副本，避免"改了一份、装的是另一份"。
+> 实现细节（踩过的坑）：
+> - Windows 上软链接需要开发者模式/管理员，而 Git Bash 的 `ln -s` 在没权限时**不报错、直接复制一份**，所以脚本用 `-ef`（同一个文件）确认链接真的建成，失败则改用硬链接（同盘、无需权限）。
+> - 硬链接会在"整份替换文件"的保存方式下失效（`sed -i`、某些编辑器的原子保存会新建 inode）。`npm run check` 能发现这种情况，重跑 `npm run link` 即修复：
+>
+> ```bash
+> npm run link    # = bash scripts/install.sh --link
+> npm run check   # 一致 / 已断开 / 未安装
+> npm test        # 47 项自检
+> ```
+
+### 方式二：作为 pi 包
+
+```bash
+pi install git:<this-repo-url>@v1
+```
+
+包只装扩展；**规约与 Claude Code 的 deny 仍需运行 `scripts/install.sh`**（那是给其它 agent 用的，不属于 pi 包能力）。
+
+### Windows 注意
+
+`bash` 在 Windows 上可能解析到 `C:\Windows\System32\bash.exe`（WSL 启动器）。此时 `$HOME` 是 `/home/<user>`，文件会装进 WSL 的 home，Windows 上的 agent 读不到，而且不会报错。判据只有一条：输出的路径是 `/c/Users/...`（Git Bash ✅）还是 `/mnt/c/...`（WSL ❌）。任何 PATH 下都确定可用的写法：
+
+```powershell
+& "C:\Program Files\Git\bin\bash.exe" "C:\path\to\pi-secret-guard\scripts\install.sh"
+```
+
+脚本已内置运行时自检：检测到 WSL 会直接中止并给出正确命令（确实要装在 WSL 里才设 `SECRET_GUARD_ALLOW_WSL=1`）。
+
+## 验证
+
+```bash
+npm test          # node --experimental-strip-types tests/self-test.ts
+npm run check     # bash scripts/check.sh，判断本机安装是否与仓库一致
+```
+
+`tests/self-test.ts` 完全自包含：在临时目录造一份**合成**的 `.env`/`.session`/环境变量（不是任何真实凭据），断言 47 项行为（放行正确姿势、各类拦截、输出脱敏、以及"不误伤"），跑完自动清理。不读你的项目，也不依赖 cwd。
+
+装好后在 agent 里还可以用 `/secret-guard` 查看它加载了几个凭据值、来自哪些文件（不显示值）。
+
+## 已知边界
+
+护栏挡的是"手滑与顺手"，不是"故意绕过"：
+
+- 识别靠启发式：**文件名像凭据**、或**变量名里凭据词成段/成后缀**。`ZENTAO_XXX=密码` 这种名字认不出，把密码另存成 `notes.txt` 也认不出。
+- 值短于 6 字符、或等于 `test`/`true`/`changeme` 之类占位值时不脱敏（避免大面积误伤）。
+- 单变量引用（`$VAR`、`$env:VAR`）放行 —— 那是被鼓励的用法，值靠输出脱敏兜底。
+- **已经泄露过的凭据不会因为装了护栏变安全**：该轮换的仍然要轮换（会话记录已经落盘，删文件不算补救）。
+
+收紧/放宽都集中在 `extensions/secret-guard.ts` 顶部常量：`SECRET_FILE_PATTERNS`、`SECRET_KEY`、`ENV_SECRET_KEY`、`ENV_SECRET_KEY_GLUED`、`MIN_SECRET_LEN`。
+
+## 文档
+
+- [`docs/design-notes.md`](docs/design-notes.md) —— 规则如何判定、为什么这样切、以及一次真实的误拦复盘（18 次历史拦截全是误拦，据此收紧的四处）。
+- [`config/global-rules.md`](config/global-rules.md) —— 随扩展一起分发的凭据使用规约（可单独拷进任何项目的 `AGENTS.md`）。
+
+## 卸载
+
+```bash
+bash scripts/uninstall.sh
+```
+
+删扩展（若有 `.bak` 则恢复）、删各指令文件里的标记块（文件因此变空则删除）、按 `config/claude-deny.json` 做差集移除 deny 规则。卸载后同样需要重启 agent。
+
+## License
+
+[MIT](LICENSE)

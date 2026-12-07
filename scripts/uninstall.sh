@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# secret-guard 卸载脚本（只撤掉本包装的东西，不动你其它配置）
+#
+# 用法：
+#   bash scripts/uninstall.sh
+#   PI_AGENT_DIR=/path/to/agent-dir bash scripts/uninstall.sh
+#   SECRET_GUARD_EXTRA_TARGETS="$HOME/.other/AGENTS.md" bash scripts/uninstall.sh
+#
+# 做三件事：
+#   1. 删除 <agent-dir>/extensions/secret-guard.ts（若有 .bak-* 备份，恢复最新一个）
+#   2. 从各 agent 全局指令文件里删除带标记的规约块；文件因此变空则删除该文件
+#   3. 从 ~/.claude/settings.json 里精确移除本包写入的 deny 规则（其余配置原样保留）
+
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+AGENT_DIR="${PI_AGENT_DIR:-$HOME/.pi/agent}"
+STAMP="$(date +%Y%m%d-%H%M%S)"
+BEGIN="<!-- secret-guard:begin v1 -->"
+END="<!-- secret-guard:end -->"
+
+say() { printf '%s\n' "$*"; }
+warn() { printf '警告: %s\n' "$*" >&2; }
+
+# ── 运行时自检：WSL 的 $HOME 与 Windows agent 读的不是同一地方 ──
+if [ -n "${WSL_DISTRO_NAME:-}" ] || grep -qi microsoft /proc/version 2>/dev/null; then
+	warn "当前是 WSL 的 bash（不是 Git Bash/MSYS）；若当初是装到 Windows 的 home，这里什么也找不到。"
+	warn "正确做法：& \"C:\\Program Files\\Git\\bin\\bash.exe\" \"<本包>\\scripts\\uninstall.sh\""
+	if [ "${SECRET_GUARD_ALLOW_WSL:-0}" != "1" ]; then
+		warn "已中止。确实要从 WSL 里卸载请设 SECRET_GUARD_ALLOW_WSL=1"
+		exit 1
+	fi
+fi
+say "运行环境: $(uname -s) | HOME=$HOME | agent 目录=$AGENT_DIR"
+
+say "本包只删除带标记的内容；没有标记的旧版规约请手工处理（见 README「卸载」）。"
+
+# ── 1. 扩展 ────────────────────────────────────────────────────────────────
+TARGET="$AGENT_DIR/extensions/secret-guard.ts"
+if [ -f "$TARGET" ]; then
+	rm -f "$TARGET"
+	say "🗑  已删除扩展: $TARGET"
+	# 恢复最近一次安装前的备份（如果存在）
+	LATEST_BAK="$(ls -1t "$TARGET".bak-* 2>/dev/null | head -1 || true)"
+	if [ -n "$LATEST_BAK" ]; then
+		cp "$LATEST_BAK" "$TARGET"
+		say "↩️  已恢复备份: $(basename "$LATEST_BAK") → secret-guard.ts"
+	fi
+else
+	say "ℹ️  扩展不存在，跳过: $TARGET"
+fi
+
+# ── 2. 规约块 ──────────────────────────────────────────────────────────────
+TARGETS=(
+	"$AGENT_DIR/AGENTS.md"
+	"$HOME/.codex/AGENTS.md"
+	"$HOME/.config/opencode/AGENTS.md"
+	"$HOME/.claude/CLAUDE.md"
+)
+if [ -n "${SECRET_GUARD_EXTRA_TARGETS:-}" ]; then
+	# shellcheck disable=SC2206
+	TARGETS+=($SECRET_GUARD_EXTRA_TARGETS)
+fi
+
+for f in "${TARGETS[@]}"; do
+	[ -f "$f" ] || continue
+	if ! grep -qF "$BEGIN" "$f"; then
+		if grep -qF "# 全局凭据使用规约" "$f"; then
+			warn "$f 里有不带标记的旧版规约，未自动删除"
+		fi
+		continue
+	fi
+	TMP="$(mktemp)"
+	awk -v b="$BEGIN" -v e="$END" '
+		$0 == b { skip = 1; next }
+		$0 == e { skip = 0; next }
+		!skip { print }
+	' "$f" >"$TMP"
+	mv "$TMP" "$f"
+	# 只剩空白就删掉文件，避免留下空壳
+	if ! grep -q '[^[:space:]]' "$f"; then
+		rm -f "$f"
+		say "🗑  已删除空文件: $f"
+	else
+		say "🗑  已移除规约块: $f"
+	fi
+done
+
+# ── 3. Claude Code deny 规则 ──────────────────────────────────────────────
+CLAUDE_SETTINGS="$HOME/.claude/settings.json"
+if [ -f "$CLAUDE_SETTINGS" ] && command -v node >/dev/null 2>&1; then
+	node - "$CLAUDE_SETTINGS" "$HERE/config/claude-deny.json" "$STAMP" <<'NODE'
+const fs = require("node:fs");
+const [settingsPath, fragmentPath, stamp] = process.argv.slice(2);
+const fragment = JSON.parse(fs.readFileSync(fragmentPath, "utf8"));
+const raw = fs.readFileSync(settingsPath, "utf8");
+let settings;
+try {
+	settings = JSON.parse(raw);
+} catch (error) {
+	console.error(`警告: ${settingsPath} 不是合法 JSON，未修改（${error.message}）`);
+	process.exit(0);
+}
+const deny = Array.isArray(settings.permissions?.deny) ? settings.permissions.deny : [];
+const ours = new Set(fragment.permissions.deny);
+const kept = deny.filter((rule) => !ours.has(rule));
+const removed = deny.length - kept.length;
+if (removed === 0) {
+	console.log("ℹ️  Claude Code deny: 没有本包写入的规则，跳过");
+	process.exit(0);
+}
+fs.writeFileSync(`${settingsPath}.bak-${stamp}`, `${raw}\n`);
+settings.permissions.deny = kept;
+fs.writeFileSync(settingsPath, `${JSON.stringify(settings, null, 2)}\n`);
+console.log(`🗑  Claude Code deny: 移除 ${removed} 条，剩余 ${kept.length} 条`);
+NODE
+else
+	say "ℹ️  未发现 $CLAUDE_SETTINGS 或没有 node，跳过 deny 规则清理"
+fi
+
+cat <<'DONE'
+
+────────────────────────────────────────────
+卸载完成。记得重启 pi / ThinkRail 等 agent，扩展才会从进程里消失。
+带 .bak-<时间戳> 的备份没有被删除，确认无误后可自行清理。
+────────────────────────────────────────────
+DONE
