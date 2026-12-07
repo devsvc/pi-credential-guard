@@ -1,8 +1,17 @@
 {
-  "name": "pi-secret-guard",
+  "name": "pi-credential-guard",
   "version": "1.0.0",
   "description": "A pi extension that keeps credentials out of the agent's context: blocks reading secret files, dumping environment variables, and pasting credential values; redacts them from tool output. Ships matching rules for Codex, opencode and Claude Code.",
   "license": "MIT",
+  "author": "devsvc <open.dev@outlook.com>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/devsvc/pi-secret-guard.git"
+  },
+  "homepage": "https://github.com/devsvc/pi-secret-guard#readme",
+  "bugs": {
+    "url": "https://github.com/devsvc/pi-secret-guard/issues"
+  },
   "type": "module",
   "keywords": [
     "pi-extension",
@@ -24,7 +33,12 @@
     "test": "node --experimental-strip-types tests/self-test.ts",
     "test:scripts": "bash tests/scripts-test.sh",
     "check": "bash scripts/check.sh",
-    "link": "bash scripts/install.sh --link"
+    "link": "bash scripts/install.sh --link",
+    "prepublishOnly": "node --experimental-strip-types tests/self-test.ts"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
   },
   "engines": {
     "node": ">=22.6"

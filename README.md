@@ -1,6 +1,8 @@
-# pi-secret-guard
+# pi-credential-guard
 
 **让凭据进不了 agent 的上下文。**
+
+> npm 包名：`pi-credential-guard`；GitHub 仓库：`devsvc/pi-secret-guard`。扩展文件、`/secret-guard` 命令、规约标记块与 deny 清单都沿用原名 `secret-guard`（改名会打断已装好的机器）。
 
 一个 [pi](https://github.com/earendil-works/pi) 扩展 + 一组各 agent 通用的使用规约。起因很具体：让 agent 帮忙调接口时，它为了"看看有哪些配置项"，直接 `cat .env` 把密码打进对话，又抄进了临时脚本 —— 这类手滑靠自觉防不住，于是改成机器强制。
 
@@ -67,7 +69,10 @@ bash ~/pi-secret-guard/scripts/install.sh
 ### 方式二：作为 pi 包
 
 ```bash
-pi install git:<this-repo-url>@v1
+# npm（公开包）
+pi install npm:pi-credential-guard
+# 或者直接从 git 装（打 tag 的版本）
+pi install git:git@github.com:devsvc/pi-secret-guard.git@v1.0.0
 ```
 
 包只装扩展；**规约与 Claude Code 的 deny 仍需运行 `scripts/install.sh`**（那是给其它 agent 用的，不属于 pi 包能力）。
