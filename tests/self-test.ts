@@ -5,7 +5,7 @@
  * 跑完即删。不读你的项目、不读你的真实配置，所以可以在任何机器上直接跑。
  */
 
-import factory from "../extensions/secret-guard.ts";
+import factory, { __internals } from "../extensions/secret-guard.ts";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -37,8 +37,12 @@ writeFileSync(
 	].join("\n"),
 );
 writeFileSync(join(projectDir, ".session"), "synthetic-session");
+/* 示例文件按约定只有键名，没有值——读写应当放行 */
+writeFileSync(join(projectDir, ".env.example"), "DEMO_DB_PASSWORD=\nDEMO_SERVICE_TOKEN=\n");
 process.env.DEMO_SERVICE_API_TOKEN = envToken;
 process.env.SSH_AUTH_SOCK = pathValue;
+/* 键名是凭据键、值是路径：这条才真正走到 looksLikePath，SSH_AUTH_SOCK 的键名根本不算凭据 */
+process.env.DEMO_KEY_PATH = pathValue;
 
 /* ── 2. 装上扩展，拿到它的钩子 ──────────────────────────────────────────── */
 
@@ -161,6 +165,10 @@ check(
 	"路径型环境值不误伤",
 	(await runResult(`socket ${pathValue} ok`)) === undefined,
 );
+check(
+	"凭据键 + 路径型值不误伤（looksLikePath 真的生效）",
+	(await runResult(`key path ${pathValue} ok`)) === undefined,
+);
 check("URL 与用户名不误伤", (await runResult(`base=${baseUrl} user=demo-user plain=hello`)) === undefined);
 check("干净输出原样返回", (await runResult("hello world")) === undefined);
 
@@ -192,11 +200,84 @@ check("cat *.env 仍拦截", (await call({ command: "cat *.env" }))?.block === t
 check("cat 后接 .env 路径仍拦截", (await call({ command: "cat /tmp/x/.env" }))?.block === true);
 check("PowerShell 列出 Env: 仍拦截", (await call({ command: `powershell -Command "Get-ChildItem Env:"` }))?.block === true);
 
-/* ── 10. 收尾 ───────────────────────────────────────────────────────────── */
+/* ── 9c. 回归：.env.* 与尾部通配（发现 1）──────────────────────────────── */
+
+check("cat .env.production 被拦截", (await call({ command: "cat .env.production" }))?.block === true);
+check("head -5 .env.local 被拦截", (await call({ command: "head -5 .env.local" }))?.block === true);
+check("cat ./.env.staging 被拦截", (await call({ command: "cat ./.env.staging" }))?.block === true);
+check("cat .env* 被拦截", (await call({ command: "cat .env*" }))?.block === true);
+check("cat .env.* 被拦截", (await call({ command: "cat .env.*" }))?.block === true);
+check("base64 .env.production 被拦截", (await call({ command: "base64 .env.production | xargs echo" }))?.block === true);
+check("代码属性 a.b.key 跟在 cat 后也不误判", (await call({ command: "cat a.b.key" })) === undefined);
+check("代码属性 card.dataset.key 不误判", (await call({ command: "cat card.dataset.key" })) === undefined);
+
+/* ── 9d. 示例文件：读写放行、打印仍拦（发现 5）────────────────────────── */
+
+check("read .env.example 放行", (await call({ path: join(projectDir, ".env.example") }, "read")) === undefined);
+check(
+	"write .env.example 放行",
+	(await call({ path: join(projectDir, ".env.example"), content: "DEMO_DB_PASSWORD=\n" }, "write")) === undefined,
+);
+check(
+	"edit .env.example 放行",
+	(await call({ path: join(projectDir, ".env.example"), edits: [{ oldText: "a", newText: "b" }] }, "edit")) === undefined,
+);
+check("read .env.example 的变体 .env.template 放行", (await call({ path: join(projectDir, ".env.template") }, "read")) === undefined);
+check("read .env 仍拦截", (await call({ path: join(projectDir, ".env") }, "read"))?.block === true);
+check("cat .env.example 仍拦截（打印边界不变）", (await call({ command: "cat .env.example" }))?.block === true);
+
+/* ── 9e. tee 落盘（发现 4）────────────────────────────────────────────── */
+
+check("echo $凭据变量 | tee 文件 被拦截", (await call({ command: "echo $DEMO_DB_PASSWORD | tee /tmp/p.txt" }))?.block === true);
+check(
+	"printf ${凭据变量} | tee -a 文件 被拦截",
+	(await call({ command: `printf '%s' "$DEMO_SERVICE_TOKEN" | tee -a /tmp/p.log` }))?.block === true,
+);
+check("$" + "{凭据变量} | tee 文件 被拦截", (await call({ command: "echo ${DEMO_DB_PASSWORD} | grep . | tee /tmp/p2.txt" }))?.block === true);
+check("普通 tee 放行", (await call({ command: "echo hello | tee /tmp/out.txt" })) === undefined);
+check("npm test 2>&1 | tee 放行", (await call({ command: "npm test 2>&1 | tee /tmp/out.log" })) === undefined);
+check("凭据变量 | tee /dev/null 放行", (await call({ command: "echo $DEMO_DB_PASSWORD | tee /dev/null" })) === undefined);
+
+/* ── 10. 零凭据值：路径类与命令类规则仍须生效（发现 2）─────────────────── */
+
+{
+	const bareDir = join(root, "bare", "src");
+	mkdirSync(bareDir, { recursive: true });
+	/* 把 process.env 里所有“键名像凭据”的项临时摘掉，模拟新机器 / 干净容器 */
+	const saved: Array<[string, string | undefined]> = [];
+	for (const key of Object.keys(process.env)) {
+		if (!__internals.isEnvSecretKey(key)) continue;
+		saved.push([key, process.env[key]]);
+		delete process.env[key];
+	}
+	const bare = ctxFor(bareDir);
+	const bareCall = (toolName: string, input: any) => (handlers["tool_call"] as any)({ toolName, input }, bare);
+	const before = notifications.length;
+
+	check("零凭据值：read .env 仍拦截", (await bareCall("read", { path: join(bareDir, ".env") }))?.block === true);
+	check("零凭据值：read id_rsa 仍拦截", (await bareCall("read", { path: join(bareDir, "id_rsa") }))?.block === true);
+	check("零凭据值：cat .env 仍拦截", (await bareCall("bash", { command: "cat .env" }))?.block === true);
+	check("零凭据值：env 仍拦截", (await bareCall("bash", { command: "env" }))?.block === true);
+	check("零凭据值：printenv 仍拦截", (await bareCall("bash", { command: "printenv" }))?.block === true);
+	check("零凭据值：普通命令放行", (await bareCall("bash", { command: "ls -la" })) === undefined);
+	check(
+		"零凭据值：明确告知脱敏不生效",
+		notifications.slice(before).some((message) => message.includes("未加载到任何凭据值")),
+	);
+	check(
+		"零凭据值：提示只发一次",
+		notifications.slice(before).filter((message) => message.includes("未加载到任何凭据值")).length === 1,
+	);
+
+	for (const [key, value] of saved) if (value !== undefined) process.env[key] = value;
+}
+
+/* ── 11. 收尾 ───────────────────────────────────────────────────────────── */
 
 rmSync(root, { recursive: true, force: true });
 delete process.env.DEMO_SERVICE_API_TOKEN;
 delete process.env.SSH_AUTH_SOCK;
+delete process.env.DEMO_KEY_PATH;
 
 const failed = results.filter((r) => r.startsWith("FAIL"));
 console.log(results.join("\n"));

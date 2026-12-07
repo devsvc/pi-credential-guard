@@ -45,8 +45,17 @@ const SECRET_FILE_PATTERNS = [
  */
 const DUMP_COMMAND_WORD = /^(cat|bat|batcat|less|more|head|tail|strings|xxd|od|base64|nl|dd|tac|type|get-content)$/i;
 
+/**
+ * 示例/模板类 .env 按约定只有键名、没有值：读写放行。
+ * 打印（cat/head…）仍按凭据文件处理，保持“不打印 env 文件”这条边界单一。
+ */
+const SAFE_ENV_NAME = /^\.env\.(example|sample|template|dist)$/i;
+
 /** 命令分段：; && || | 换行 都算新的一句（引号/heredoc 里的内容会被一并切开，所以后面只看操作数） */
 const SEGMENT_SEPARATOR = /;|&&|\|\||\||\r?\n/;
+
+/** 一条管道：; && || 换行 分开，管道内再用 | 分段（tee 判据要看“同一管道里它左边有什么”） */
+const PIPELINE_SEPARATOR = /;|&&|\|\||\r?\n/;
 
 /** .env 里键名像凭据的才当凭据（值本身是否“像随机串”不做启发式判断） */
 const SECRET_KEY = /(pass|passwd|pwd|secret|token|key|credential|private|auth)/i;
@@ -126,6 +135,9 @@ const REDACTED = "***";
 type Cache = { path: string; mtimeMs: number; values: string[] };
 
 const caches = new Map<string, Cache>();
+
+/** “未加载到任何凭据值”只提示一次，避免每条工具调用都弹窗 */
+let warnedNoSecrets = false;
 
 /** 从 cwd 向上找 .env（最多 4 层），项目根目录常常不是 cwd */
 function envFileCandidates(cwd: string): string[] {
@@ -237,21 +249,24 @@ function isSecretPath(path: string): boolean {
 
 /**
  * 判断一个词是否真的在指凭据文件（作为命令的操作数时）。
- * 排除两类误伤：`card.dataset.key` 这种代码属性（多个点）、`${key}` 这种表达式。
+ * 排除两类误伤：`card.dataset.key` 这种代码属性（多个点、名字也不以点开头）、`${key}` 这种表达式。
+ * 反过来，`.env.production` 虽然也有多个点，但它是点开头的文件，不能当代码属性放过。
  */
 function isSecretOperand(token: string): boolean {
-	/* 通配符前缀还原：*.env / **\/.env 当作 .env 看 */
-	const normalized = token.replace(/^\*+\./, ".").replace(/^\*+\//, "");
-	const matched = isSecretPath(token) ? token : isSecretPath(normalized) ? normalized : undefined;
-	if (!matched) return false;
-	const name = basename(matched);
-	/* 代码表达式（${key}、f(key)、arr[key]）不当文件 */
-	if (/[()[\]{}'"$]/.test(name)) return false;
-	const hasSeparator = /[\\/]/.test(token) || token.startsWith("*");
-	const dots = (name.match(/\./g) ?? []).length;
-	/* 代码里的 a.b.key：多个点且不像路径 */
-	if (dots > 1 && !hasSeparator) return false;
-	return true;
+	/* 通配还原：*.env / **\/.env / .env* / .env.* 都当成 .env 一类的凭据文件 */
+	const forms = new Set([token, token.replace(/^\*+\./, ".").replace(/^\*+\//, "")]);
+	for (const form of [...forms]) forms.add(form.replace(/\*+$/, "").replace(/\.$/, ""));
+	for (const form of forms) {
+		if (form.length === 0 || !isSecretPath(form)) continue;
+		const name = basename(form);
+		/* 代码表达式（${key}、f(key)、arr[key]）不当文件 */
+		if (/[()[\]{}'"$]/.test(name)) continue;
+		/* 代码里的 a.b.key：多个点、不像路径、名字也不以点开头 */
+		const hasSeparator = /[\\/]/.test(token) || token.startsWith("*");
+		if (!hasSeparator && !name.startsWith(".") && (name.match(/\./g) ?? []).length > 1) continue;
+		return true;
+	}
+	return false;
 }
 
 /** 把命令切成一句一句（; && || | 换行） */
@@ -336,6 +351,27 @@ function writesSecretVarToFile(command: string, knownSecrets: Set<string>): bool
 	return false;
 }
 
+/**
+ * 命令是否把“已知凭据变量”的输出通过 tee 写进文件（`echo $X | tee f`）。
+ * 只对同一管道里 tee 左边的段负责：`echo hi | tee f` 放行，`tee /dev/null` 也放行。
+ */
+function pipesSecretVarToTee(command: string, knownSecrets: Set<string>): boolean {
+	if (knownSecrets.size === 0) return false;
+	for (const pipeline of command.split(PIPELINE_SEPARATOR)) {
+		const stages = pipeline.split("|");
+		for (let i = 1; i < stages.length; i++) {
+			const tee = /(?:^|\s)tee\s+(?:--?[a-zA-Z-]+\s+)*([^\s;|&)]+)/.exec(stages[i].trim());
+			if (!tee || tee[1] === "/dev/null") continue;
+			for (const stage of stages.slice(0, i)) {
+				for (const match of stage.matchAll(/\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/g)) {
+					if (knownSecrets.has(match[1].toUpperCase())) return true;
+				}
+			}
+		}
+	}
+	return false;
+}
+
 /** 收集一次工具调用的所有字符串参数（命令、写入内容、edit 的 old/newText…） */
 function collectText(value: unknown, out: string[] = [], depth = 0): string[] {
 	if (depth > 6 || value == null) return out;
@@ -377,27 +413,43 @@ function redactDeep(value: unknown, values: string[], depth = 0): unknown {
 
 export default function (pi: ExtensionAPI) {
 	pi.on("tool_call", async (event, ctx) => {
+		/* 路径类与命令类规则不依赖“知道值”，所以不能因为 values 为空就整体返回 */
 		const values = secretValues(ctx.cwd);
-		if (values.length === 0) return undefined;
+		if (values.length === 0 && !warnedNoSecrets) {
+			warnedNoSecrets = true;
+			if (ctx.hasUI)
+				ctx.ui.notify(
+					"secret-guard 未加载到任何凭据值：路径类与命令类规则仍在生效，但输出脱敏与“明文入参”检测不会触发。" +
+						"确认项目的 .env 在当前目录或上 3 层，或环境变量里存在凭据键。",
+					"warning",
+				);
+		}
 
 		const input = (event.input ?? {}) as Record<string, unknown>;
 		const path = typeof input.path === "string" ? input.path : undefined;
 		const command = typeof input.command === "string" ? input.command : undefined;
 
 		/* 1) 凭据明文出现在参数里——把密码抄进命令 / 写进脚本，就是上次事故的直接原因 */
-		const haystack = collectText(input).join("\n");
-		const leaked = values.find((value) => haystack.includes(value));
-		if (leaked) {
-			const reason =
-				"工具参数里出现了 .env / 环境变量中的凭据明文，已阻止。正确做法：让脚本自己读取配置" +
-				"（`set -a; source .env; set +a` 之后只在命令里写 $ZENTAO_PASSWORD 之类的变量名），" +
-				"不要把值抄进命令、脚本或任何文件。";
-			if (ctx.hasUI) ctx.ui.notify("secret-guard 拦截：参数含凭据明文", "warning");
-			return { block: true, reason };
+		if (values.length > 0) {
+			const haystack = collectText(input).join("\n");
+			const leaked = values.find((value) => haystack.includes(value));
+			if (leaked) {
+				const reason =
+					"工具参数里出现了 .env / 环境变量中的凭据明文，已阻止。正确做法：让脚本自己读取配置" +
+					"（`set -a; source .env; set +a` 之后只在命令里写 $ZENTAO_PASSWORD 之类的变量名），" +
+					"不要把值抄进命令、脚本或任何文件。";
+				if (ctx.hasUI) ctx.ui.notify("secret-guard 拦截：参数含凭据明文", "warning");
+				return { block: true, reason };
+			}
 		}
 
-		/* 2) 直接读取凭据文件 */
-		if (path && isSecretPath(path) && (event.toolName === "read" || event.toolName === "grep" || event.toolName === "edit" || event.toolName === "write")) {
+		/* 2) 直接读取凭据文件（示例/模板类 .env 除外：按约定它们只有键名） */
+		if (
+			path &&
+			isSecretPath(path) &&
+			!SAFE_ENV_NAME.test(basename(path)) &&
+			(event.toolName === "read" || event.toolName === "grep" || event.toolName === "edit" || event.toolName === "write")
+		) {
 			const name = basename(path);
 			const reason =
 				`${name} 存放凭据，禁止整体读取或改写。只看有哪些配置项：` +
@@ -425,12 +477,16 @@ export default function (pi: ExtensionAPI) {
 		}
 
 		/* 5) 把“已知凭据变量”的值重定向/tee 进文件——相当于把值落盘再说 */
-		if (command && writesSecretVarToFile(command, knownSecretVariableNames(ctx.cwd))) {
-			const reason =
-				"命令把凭据变量的输出重定向到了文件，已阻止。" +
-				"凭据只应在脚本内部使用，不要落盘或以任何形式打印。";
-			if (ctx.hasUI) ctx.ui.notify("secret-guard 拦截：凭据变量输出重定向", "warning");
-			return { block: true, reason };
+		if (command) {
+			const knownSecrets = knownSecretVariableNames(ctx.cwd);
+			const spills = writesSecretVarToFile(command, knownSecrets) || pipesSecretVarToTee(command, knownSecrets);
+			if (spills) {
+				const reason =
+					"命令把凭据变量的输出重定向/tee 到了文件，已阻止。" +
+					"凭据只应在脚本内部使用，不要落盘或以任何形式打印。";
+				if (ctx.hasUI) ctx.ui.notify("secret-guard 拦截：凭据变量输出落到文件", "warning");
+				return { block: true, reason };
+			}
 		}
 
 		return undefined;
@@ -471,6 +527,10 @@ export default function (pi: ExtensionAPI) {
 			});
 			if (files.length === 0) lines.push("未找到 .env（当前目录及上 3 层）");
 			lines.push(`系统环境变量：${fromEnv.length} 个凭据值`);
+			if (values.length === 0)
+				lines.push(
+					"⚠️ 未加载到任何凭据值：路径类与命令类规则仍生效，但输出脱敏与“明文入参”检测不会触发。",
+				);
 			ctx.ui.notify(`secret-guard 生效中，共 ${values.length} 个凭据值：\n${lines.join("\n")}`, "info");
 		},
 	});
@@ -479,11 +539,13 @@ export default function (pi: ExtensionAPI) {
 /* 供自检与诊断使用（不影响扩展行为）：把规则暴露出来，便于回答“这次拦截是哪条命中的” */
 export const __internals = {
 	SECRET_FILE_PATTERNS,
+	SAFE_ENV_NAME,
 	DUMP_COMMAND_WORD,
 	ENV_SECRET_KEY,
 	ENV_SECRET_KEY_GLUED,
 	isSecretPath,
 	isSecretOperand,
+	pipesSecretVarToTee,
 	looksLikeDumpOfSecretFile,
 	dumpsEnvironment,
 	writesSecretVarToFile,
