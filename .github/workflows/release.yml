@@ -92,7 +92,15 @@ jobs:
           # --loglevel=silly 是为了拿到 npm 内部 oidc 模块的诊断行；失败时只把带 oidc 的行公开，
           # 那些行是 npm 自己脱敏过的（令牌只出现在 Authorization 头里，不会被这些行包含）。
           if npm publish --provenance --access public --tag latest --loglevel=silly 2>&1 | tee publish.log; then
-            echo "发布成功：$name@$version"
+            # npm publish 返回 0 不等于“已经在 registry 上”：暂存发布（staged）也会返回成功。
+            # 所以发布后再查一次，结果公开成 annotation，不看日志也能确认。
+            confirmed="$(npm view "$name@$version" version 2>/dev/null || true)"
+            if [ -n "$confirmed" ]; then
+              echo "::notice title=published::$name@$confirmed 已在 registry 可见"
+            else
+              echo "::error title=published but invisible::npm publish 返回 0，但 npm view $name@$version 查不到；可能是 staged 发布（需批准）或发到了别的 registry"
+              exit 1
+            fi
           else
             detail="$(grep -i 'oidc' publish.log | tail -8 | tr '\n' ' ' | sed 's/%/%25/g')"
             [ -n "$detail" ] || detail="$(grep -v '^npm notice' publish.log | tail -8 | tr '\n' ' ' | sed 's/%/%25/g')"
