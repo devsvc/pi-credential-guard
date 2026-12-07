@@ -38,7 +38,7 @@
 ### 方式一：装到本机（推荐，同时覆盖 pi 与 ThinkRail）
 
 ```bash
-git clone <this-repo> ~/pi-secret-guard
+git clone git@github.com:devsvc/pi-secret-guard.git ~/pi-secret-guard
 bash ~/pi-secret-guard/scripts/install.sh
 # 重启 pi / ThinkRail 后生效，新会话里执行 /secret-guard 验证
 ```
