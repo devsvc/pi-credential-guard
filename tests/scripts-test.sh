@@ -98,7 +98,13 @@ deny_count() {
 manifest_has() {
 	node -e 'const fs=require("fs");const [p,r]=process.argv.slice(1);if(!fs.existsSync(p)){process.stdout.write("missing");process.exit(0)}const m=JSON.parse(fs.readFileSync(p,"utf8"));process.stdout.write((m.deny??[]).includes(r)?"yes":"no")' "$MANIFEST" "$1"
 }
-backups() { ls -1 "$HOME_DIR/.claude" 2>/dev/null | grep -c 'settings.json.bak-' || true; }
+backups() {
+	local count=0 file
+	for file in "$HOME_DIR/.claude/settings.json.bak-"*; do
+		[ -e "$file" ] && count=$((count + 1))
+	done
+	printf '%s\n' "$count"
+}
 
 install_run
 check "deny：install 退出 0" "$?" "0"

@@ -88,6 +88,7 @@ pi install git:<this-repo-url>@v1
 npm test              # node --experimental-strip-types tests/self-test.ts（跨平台）
 npm run test:scripts  # bash tests/scripts-test.sh（需 bash；临时 HOME，不碰真配置）
 npm run check         # bash scripts/check.sh，判断本机安装是否与仓库一致
+shellcheck --severity=warning scripts/*.sh tests/scripts-test.sh   # 可选，CI 在 ubuntu 上跑这一步
 ```
 
 `tests/self-test.ts` 完全自包含：在临时目录造一份**合成**的 `.env`/`.env.example`/`.session`/环境变量（不是任何真实凭据），断言 121 项行为（放行正确姿势、各类拦截、输出脱敏、零凭据值时仍拦截、以及"不误伤"），跑完自动清理。不读你的项目，也不依赖 cwd。
