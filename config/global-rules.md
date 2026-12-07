@@ -7,8 +7,10 @@
 1. **不得提取、打印、复制凭据的值**：`.env`、`.env.*`、`.session`、`auth.json`、`~/.ssh/id_*`、
    `*.pem`、`*.key`、`~/.aws/credentials`、`~/.netrc`、`~/.git-credentials`、`~/.npmrc`、`~/.pypirc`、
    `~/.kube/config`、`~/.docker/config.json`。
-2. 需要知道"有哪些配置项"时**只看键名**：`grep -o '^[A-Za-z_]*=' .env`。
-   禁止 `cat` / `head` / `tail` / `base64` / `strings` 这些文件，禁止把整个文件读进上下文。
+2. 需要知道"有哪些配置项"时**只看键名**：`grep -o '^[A-Za-z_]*=' .env`（也可以用 `grep -c`/`grep -q`、
+   `cut -d= -f1`、`sed` 把等号之后删掉、`awk -F= '{print $1}'`）。
+   禁止 `cat` / `head` / `tail` / `sed -n p` / `awk 1` / `grep ''` / `sort` / `base64` / `strings` 这些文件，
+   禁止 `git show`/`git diff`/`git blame`/`git log -p` 把它们从历史里取出来；禁止把整个文件读进上下文。
 3. 需要用某个凭据时，让脚本在内部自己读：`set -a; source .env; set +a`，
    命令、代码、测试里只出现 `$VAR` 变量名，绝不出现值。
 4. 禁止整份打印环境变量：`env`、`printenv`、裸 `set`、`export -p`、`declare -x`、

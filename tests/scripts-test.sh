@@ -86,6 +86,63 @@ check "CRLF：块外内容保留" "$(count "$AGENTS" "KEEP-TAIL")" "1"
 check_run
 check "CRLF：check.sh 也认为一致（不会误报）" "$?" "0"
 
+# ── 6. deny 规则：只删自己加的、无变化不写（发现 14）─────────────────────
+setup deny
+mkdir -p "$HOME_DIR/.claude"
+SETTINGS="$HOME_DIR/.claude/settings.json"
+MANIFEST="$HOME_DIR/.claude/.secret-guard-deny.json"
+printf '{"permissions":{"deny":["Bash(my own rule)","Read(.env)"]}}\n' >"$SETTINGS"
+deny_count() {
+	node -e 'const fs=require("fs");const [p,r]=process.argv.slice(1);const s=JSON.parse(fs.readFileSync(p,"utf8"));process.stdout.write(String((s.permissions?.deny??[]).filter((x)=>x===r).length))' "$SETTINGS" "$1"
+}
+manifest_has() {
+	node -e 'const fs=require("fs");const [p,r]=process.argv.slice(1);if(!fs.existsSync(p)){process.stdout.write("missing");process.exit(0)}const m=JSON.parse(fs.readFileSync(p,"utf8"));process.stdout.write((m.deny??[]).includes(r)?"yes":"no")' "$MANIFEST" "$1"
+}
+backups() { ls -1 "$HOME_DIR/.claude" 2>/dev/null | grep -c 'settings.json.bak-' || true; }
+
+install_run
+check "deny：install 退出 0" "$?" "0"
+check "deny：清单已写出" "$([ -f "$MANIFEST" ] && echo yes || echo no)" "yes"
+check "deny：用户已有的 Read(.env) 不记入清单" "$(manifest_has 'Read(.env)')" "no"
+check "deny：本包新增的规则记入清单" "$(manifest_has 'Bash(printenv*)')" "yes"
+check "deny：Read(.env) 没有重复" "$(deny_count 'Read(.env)')" "1"
+check "deny：用户的其它规则保留" "$(deny_count 'Bash(my own rule)')" "1"
+
+before_backups="$(backups)"
+sleep 1
+install_run
+check "deny：无变化重跑不新增备份" "$(backups)" "$before_backups"
+
+uninstall_run
+check "deny：卸载退出 0" "$?" "0"
+check "deny：用户原本就有的 Read(.env) 仍在" "$(deny_count 'Read(.env)')" "1"
+check "deny：用户自己的规则仍在" "$(deny_count 'Bash(my own rule)')" "1"
+check "deny：本包新增的规则已移除" "$(deny_count 'Bash(printenv*)')" "0"
+check "deny：清单已清理" "$([ -f "$MANIFEST" ] && echo yes || echo no)" "no"
+
+# 清单缺失：回退到差集，但必须警告
+setup deny-fallback
+mkdir -p "$HOME_DIR/.claude"
+SETTINGS="$HOME_DIR/.claude/settings.json"
+MANIFEST="$HOME_DIR/.claude/.secret-guard-deny.json"
+printf '{"permissions":{"deny":["Bash(my own rule)","Read(.env)"]}}\n' >"$SETTINGS"
+install_run
+rm -f "$MANIFEST"
+uninstall_err="$(HOME="$HOME_DIR" PI_AGENT_DIR="$HOME_DIR/agent" bash "$HERE/scripts/uninstall.sh" 2>&1 >/dev/null)"
+check "deny（无清单）：回退时明确警告" "$(printf '%s' "$uninstall_err" | grep -c 'deny 清单')" "1"
+check "deny（无清单）：差集规则被删（旧行为）" "$(deny_count 'Read(.env)')" "0"
+
+# ── 7. --link 装过之后，不带 --link 重装不能因“同一个文件”失败 ──────────
+setup relink
+EXT="$HOME_DIR/agent/extensions/secret-guard.ts"
+HOME="$HOME_DIR" PI_AGENT_DIR="$HOME_DIR/agent" bash "$HERE/scripts/install.sh" --link >/dev/null 2>&1
+check "link 安装：退出 0" "$?" "0"
+check "link 安装：扩展与仓库是同一文件" "$([ "$EXT" -ef "$HERE/extensions/secret-guard.ts" ] && echo same || echo diff)" "same"
+install_run
+check "覆盖安装（不带 --link）：退出 0" "$?" "0"
+check "覆盖安装：链接没有被拆成副本" "$([ "$EXT" -ef "$HERE/extensions/secret-guard.ts" ] && echo same || echo diff)" "same"
+check "覆盖安装：规约也写进去了" "$(count "$AGENTS" "$BEGIN")" "1"
+
 # ── 结果 ─────────────────────────────────────────────────────────────────
 printf '\n共 %d 项，失败 %d 项\n' "$((pass + fail))" "$fail"
 [ "$fail" -eq 0 ] && echo "结果: 全部通过" && exit 0

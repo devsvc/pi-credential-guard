@@ -4,9 +4,9 @@
 
 ## 判定模型：三条线索
 
-1. **凭据文件**（`SECRET_FILE_PATTERNS`）：按文件名判断，`.env` / `.env.*` / `.session` / `auth.json` / `id_rsa` / `*.pem` / `*.key` / `.netrc` / `.npmrc` / `.pypirc` / `.git-credentials`、pi 的 `sessions/**`、`/proc/<pid>/environ`。
+1. **凭据文件**（`SECRET_FILE_PATTERNS`）：按文件名判断，`.env` / `.env.*` / `.session` / `auth.json` / `id_rsa` / `*.pem` / `*.key` / `.netrc` / `.npmrc` / `.pypirc` / `.git-credentials`、已知会话目录里的 `.jsonl`（`SESSION_DIR`）、`/proc/<pid>/environ`。
 2. **凭据值**（`.env` 与 `process.env`）：键名像凭据才把值当凭据 —— `.env` 用宽一点的 `SECRET_KEY`，环境变量用**更严**的 `ENV_SECRET_KEY`（要求凭据词是独立一段，避免 `PWD`、`SSH_AUTH_SOCK`、`KEYBOARD_LAYOUT` 中招）+ 粘连后缀 `ENV_SECRET_KEY_GLUED`（`XXXTOKEN`、`myToken`）。路径型的值不算凭据。
-3. **命令形状**：同一个工具调用的输入里，"dump 类动作" + "凭据操作数" 同时出现才拦。
+3. **命令形状**：同一个工具调用的输入里，"命令位置上的 dump 类动作" + "凭据操作数" 同时出现才拦（命令位置的判断见下文）。
 
 ## 为什么按"命令分段"判，而不是正则扫全文
 
@@ -58,6 +58,8 @@ git diff 4635b4d..HEAD          # HEAD 被当成 head 命令
 1. **注释里的 `*/` 会打死整个扩展**。`/proc/*/environ`、`sed 's/=.*//'` 写进块注释会提前结束注释，导致语法错误、扩展整体加载失败 —— 而这种失败在 agent 侧表现为"护栏悄悄不生效"。CI 里有一条 `node --check extensions/secret-guard.ts` 专门盯这个。
 2. **脱敏必须发生在写入会话记录之前**。扩展用 `tool_result` 钩子（pi 在把工具结果落盘前调用），所以替换后的 `***` 才是被持久化的内容；只在前端隐藏是没用的。
 
+   补充（确认于 2026-12）：落盘链路是 `_afterToolCall` → `emitToolResult`（扩展钩子）→ `createToolResultMessage`（`role: "toolResult"`，带 `details`）→ `sessionManager.appendMessage` → `_persist` 的 `JSON.stringify(entry)`。也就是说 **`details` 同样会原样进 `session.jsonl`**，所以 `content`/`structuredContent`/`details` 三处都得脱敏；内置 bash 工具的 `details` 只是 `truncation` + `fullOutputPath`，真正的风险在把正文塞进 `details` 的 MCP/扩展工具与错误文本。pi 自带一个 `createRedactor`，但它只用于遥测/诊断载荷，与会话持久化无关。
+
 ## 有意保留的不对称
 
 - 禅道/GitLab 这类外部系统返回的文本是否做 HTML 转义还原，与此扩展无关，但同理：**本地是权威原文，只还原远端**。
@@ -88,3 +90,37 @@ git diff 4635b4d..HEAD          # HEAD 被当成 head 命令
 ### 安装/卸载脚本：标记不平衡就不许动
 
 两个脚本原来只看 `grep -qF BEGIN` 就从 BEGIN 删到 END，缺 END 时会连用户的其余内容一起删。现在先取两端行号（比较前去掉行尾 `\r`，CRLF 文件也能认），要求两端都在且 END 不早于 BEGIN，否则跳过该文件、继续处理其它目标、最后以非零退出码报告。回归在 `tests/scripts-test.sh`（临时 HOME，不碰真配置）。
+
+## 2026-12 第二批：低优先级的四处收紧
+
+### dump 判定改成“跟命令位置走”
+
+原来的实现是“段内前 3 个词里有 `cat|head|…` + 任一个操作数是凭据文件”。它同时造成两类错：误伤（`echo cat .env` 里 `cat` 不在命令位置也被当成打印）和漏检（`docker exec app cat .env` 的命令词在第 4 个词之后，窗口外）。
+
+现在 `commandPosition(words)` 先算出“真正被执行的命令词”：跳过 `VAR=1`、`sudo`/`time`/`nohup`/`xargs`/`env` 这类包装词、`--`，以及 `docker|podman|kubectl exec <容器>` 里的运行时、选项和容器名。只有命令位置上的词才会被当作 dump 命令。副产物：`cat .env >/dev/null`（重定向全指向 `/dev/null`）也被识别为“只是探测存在性”，不再拦。
+
+### 词表扩了，就必须配白名单
+
+`sed`/`awk`/`grep`/`sort` 都被纳入词表后，“只看键名”的正确姿势会被误伤。于是 `showsOnlyKeys` 保留四种写法：grep 的 `-o` 加一个锚定行首的字符类（如 `^[A-Za-z_]*=`）、grep 的 `-c/-l/-q/-L`、sed 删掉等号之后、awk 用 `-F=` 只打第一列。`cut` 干脆不入词表——`cut -d= -f1 .env` 就是文档里推荐的写法。
+
+git 单独判：`show|diff|blame|cat-file|grep` 算内容打印，`log` 只在带 `-p/--patch/-u` 时算；`-c key=value`、`-C <dir>` 这类选项位会先被跳过再找子命令。`isSecretOperand` 同时学会剥 `rev:path` 的 rev，`git show HEAD:.env` 才拦得住。
+
+> 又踩了一次注释坑：白名单的注释里写了 `sed 's/=.*//'` 的原文，`*/` 提前结束块注释——`import` 直接语法错误。现在注释只用文字描述，并在旁边写明为什么不能写原文。`node --check` 居然过了，是 `import` 才报——所以 CI 里那个 parse check 只能当第一道闸。
+
+### 缓存与上界
+
+`.env` 解析结果现在同时包含值（`values`）与凭据键名（`keys`），`knownSecretVariableNames` 不再自己重读文件，而是复用同一份 mtime 缓存；`caches` 变成上限 8 的 LRU（每次命中重新插入，超出淘汰最旧路径）。
+
+### 会话记录只认已知目录
+
+`path.includes("sessions") && endsWith(".jsonl")` 会把项目里恰好叫 `sessions/` 的样例数据也拦掉。现在只认 `~/.pi/agent/sessions/`、`~/.claude/projects/`、`~/.claude/sessions/`、`~/.codex/sessions/`、`~/.config/opencode/sessions/` 这五个目录。
+
+### deny 规则要知道自己加了什么
+
+`uninstall.sh` 以前按“与 `config/claude-deny.json` 取差集”删，用户自己写过的 `Read(.env)` 会被一起删。现在 `install.sh` 把**实际新增**的规则写进 `~/.claude/.secret-guard-deny.json`，卸载只删清单里的；清单缺失时回退旧逻辑并在 stderr 警告。顺带：没有任何新增时不再重写 `settings.json`，也不再生 `.bak-<时间戳>`（以前每次运行都多一份）。
+
+### 跑自检时撞上的另一个坑：`cp` 拒绝覆盖自己
+
+本机是 `--link` 装出来的（扩展是指向仓库的硬链接）。再跑一次不带 `--link` 的 `install.sh` 时，脚本走到 `cp "$SOURCE" "$TARGET"`——而这两个路径是同一个 inode，`cp` 直接以 `same file` 报错，`set -e` 把脚本在第一步就带走，后面的规约块一条都没更新。
+
+现在先判 `-ef`：目标已经是仓库里同一个文件就跳过复制、保留链接（非 `--link` 模式也不把开发用的链接拆成副本）。回归在 `tests/scripts-test.sh` 的 `relink` 组：`--link` 装 → 不带参数重装 → 退出码 0、链接仍是同一文件、规约块也写进去了。

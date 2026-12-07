@@ -139,7 +139,7 @@ check("子目录里 cat 上级 .env 被拦截", nested?.block === true);
 	const res = await runResult(`line1\npassword=${filePassword}\ntoken=${fileToken}\nline2`);
 	const text = res?.content?.[0]?.text ?? "";
 	check(".env 凭据输出脱敏", text.includes("***") && !text.includes(filePassword) && !text.includes(fileToken));
-	check("details 原样保留", res?.details === undefined);
+	check("没有 details 时不造一个出来", res?.details === undefined);
 }
 {
 	const res = await (handlers["tool_result"] as any)(
@@ -152,7 +152,24 @@ check("子目录里 cat 上级 .env 被拦截", nested?.block === true);
 		ctx,
 	);
 	check("structuredContent 同步脱敏", !JSON.stringify(res?.structuredContent ?? "").includes(filePassword));
-	check("details 不被改动", res?.details?.raw === "keep-me");
+	check("details 里没有凭据时原样保留", res?.details?.raw === "keep-me");
+}
+{
+	/* details 会被写进会话记录（pi 的 createToolResultMessage → sessionManager.appendMessage），
+	   所以它和 content 一样必须脱敏；以前这里是把凭据原样传回去的。 */
+	const res = await (handlers["tool_result"] as any)(
+		{
+			toolName: "mcp__demo__call",
+			content: [{ type: "text", text: "ok" }],
+			details: { request: { url: "https://example.internal/api", body: { password: filePassword } }, token: envToken },
+		},
+		ctx,
+	);
+	const details = JSON.stringify(res?.details ?? {});
+	check("仅有 details 含凭据时也会脱敏", details.includes("***"));
+	check("details 里不再有凭据明文", !details.includes(filePassword) && !details.includes(envToken));
+	check("details 的非凭据字段保留", res?.details?.request?.url === baseUrl);
+	check("只有 details 变了也不弄丢 content", res?.content?.[0]?.text === "ok");
 }
 {
 	const res = await runResult(`token is ${envToken} done`);
@@ -237,6 +254,78 @@ check("$" + "{凭据变量} | tee 文件 被拦截", (await call({ command: "ech
 check("普通 tee 放行", (await call({ command: "echo hello | tee /tmp/out.txt" })) === undefined);
 check("npm test 2>&1 | tee 放行", (await call({ command: "npm test 2>&1 | tee /tmp/out.log" })) === undefined);
 check("凭据变量 | tee /dev/null 放行", (await call({ command: "echo $DEMO_DB_PASSWORD | tee /dev/null" })) === undefined);
+
+/* ── 9f. 扩展的 dump 词表与命令位置（发现 8 / 9 / 10）───────────────────── */
+
+check("sed 打印 .env 被拦截", (await call({ command: "sed -n '1,99p' .env" }))?.block === true);
+check("awk 打印 .env 被拦截", (await call({ command: "awk 1 .env" }))?.block === true);
+check("sort .env 被拦截", (await call({ command: "sort .env" }))?.block === true);
+check("grep '' .env 被拦截", (await call({ command: "grep '' .env" }))?.block === true);
+check("grep -v '^#' .env 被拦截", (await call({ command: "grep -v '^#' .env" }))?.block === true);
+check("rg 打印 .env 被拦截", (await call({ command: "rg -N '' .env" }))?.block === true);
+check("diff 两个 .env 被拦截", (await call({ command: "diff .env .env.bak" }))?.block === true);
+check("git show HEAD:.env 被拦截", (await call({ command: "git show HEAD:.env" }))?.block === true);
+check("git log -p -- .env 被拦截", (await call({ command: "git log -p -- .env" }))?.block === true);
+check("git blame .env 被拦截", (await call({ command: "git blame .env" }))?.block === true);
+
+/* 键名白名单：这些写法只输出键名，必须放行 */
+check("grep -c .env 放行（只输出条数）", (await call({ command: "grep -c '' .env" })) === undefined);
+check("grep -q .env 放行（只问存在性）", (await call({ command: "grep -q '^DEMO_DB_PASSWORD=' .env" })) === undefined);
+check("sed 's/=.*//' .env 放行（只留键名）", (await call({ command: "sed 's/=.*//' .env" })) === undefined);
+check("awk -F= '{print $1}' .env 放行", (await call({ command: `awk -F= '{print $1}' .env` })) === undefined);
+check("cut -d= -f1 .env 放行", (await call({ command: "cut -d= -f1 .env" })) === undefined);
+check("awk 打印值仍拦截", (await call({ command: `awk -F= '{print $2}' .env` }))?.block === true);
+
+/* 命令位置：包装前缀之后仍算命令位置，误伤要消失 */
+check("docker exec app cat .env 被拦截", (await call({ command: "docker exec app cat .env" }))?.block === true);
+check("kubectl exec pod -- cat .env 被拦截", (await call({ command: "kubectl exec pod -- cat .env" }))?.block === true);
+check("sudo cat .env 被拦截", (await call({ command: "sudo cat .env" }))?.block === true);
+check("nohup cat .env 被拦截", (await call({ command: "nohup cat .env" }))?.block === true);
+check("env FOO=1 cat .env 被拦截", (await call({ command: "env FOO=1 cat .env" }))?.block === true);
+check("time cat .env 被拦截", (await call({ command: "time cat .env" }))?.block === true);
+check("echo cat .env 放行（cat 不在命令位置）", (await call({ command: "echo cat .env" })) === undefined);
+check("cat .env > /dev/null 放行（只是探测存在性）", (await call({ command: "cat .env > /dev/null" })) === undefined);
+check("[ -f .env ] && cat .env >/dev/null 2>&1 放行", (await call({ command: "[ -f .env ] && cat .env >/dev/null 2>&1" })) === undefined);
+check("git log --oneline 不算打印", (await call({ command: "git log --oneline -3 -- .env" })) === undefined);
+check("git diff a..b 不误拦", (await call({ command: "git diff 4635b4d..HEAD" })) === undefined);
+check("git -c … show HEAD:.env 被拦截", (await call({ command: "git -c core.pager=cat show HEAD:.env" }))?.block === true);
+check("git show --stat 放行", (await call({ command: "git show --stat HEAD" })) === undefined);
+check("docker run … cat .env 被拦截", (await call({ command: "docker run --rm node:22 cat .env" }))?.block === true);
+check("grep PASSWORD .env 被拦截", (await call({ command: "grep PASSWORD .env" }))?.block === true);
+check("grep -o 'PASSWORD=.*' .env 被拦截", (await call({ command: `grep -o 'PASSWORD=.*' .env` }))?.block === true);
+check("sed -i 改普通文件放行", (await call({ command: `sed -i 's/a/b/' src/a.ts` })) === undefined);
+check("awk 处理 csv 放行", (await call({ command: `awk -F, '{print $2}' data.csv` })) === undefined);
+check("grep -c 普通文件放行", (await call({ command: "grep -c TODO src/a.ts" })) === undefined);
+
+/* ── 9g. 会话记录只认已知目录（发现 15）────────────────────────────────── */
+
+check(
+	"read ~/.pi/agent/sessions/*.jsonl 被拦截",
+	(await call({ path: join(root, ".pi", "agent", "sessions", "session.jsonl") }, "read"))?.block === true,
+);
+check(
+	"read ~/.claude/projects/**/*.jsonl 被拦截",
+	(await call({ path: join(root, ".claude", "projects", "p", "a.jsonl") }, "read"))?.block === true,
+);
+check(
+	"read ~/.codex/sessions/*.jsonl 被拦截",
+	(await call({ path: join(root, ".codex", "sessions", "a.jsonl") }, "read"))?.block === true,
+);
+check(
+	"项目里普通 sessions/*.jsonl 放行",
+	(await call({ path: join(projectDir, "docs", "sessions", "sample.jsonl") }, "read")) === undefined,
+);
+
+/* ── 9h. .env 缓存有上界（发现 13）─────────────────────────────────────── */
+
+check("缓存为空时不报错", __internals.cacheSize() >= 0);
+for (let i = 0; i < 10; i++) {
+	const dir = join(root, `cache-${i}`);
+	mkdirSync(dir, { recursive: true });
+	writeFileSync(join(dir, ".env"), `DEMO_DB_PASSWORD=${filePassword}-${i}\n`);
+	await runResult(`pw ${filePassword}`, dir);
+}
+check("缓存有上界（≤ 8）", __internals.cacheSize() <= 8, `size=${__internals.cacheSize()}`);
 
 /* ── 10. 零凭据值：路径类与命令类规则仍须生效（发现 2）─────────────────── */
 

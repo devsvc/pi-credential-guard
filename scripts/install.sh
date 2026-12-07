@@ -127,12 +127,18 @@ if [ "$LINK_MODE" = "1" ]; then
 		fi
 	fi
 else
-	if [ -f "$TARGET" ] && [ ! "$TARGET" -ef "$SOURCE" ] && ! cmp -s "$SOURCE" "$TARGET"; then
-		cp "$TARGET" "$TARGET.bak-$STAMP"
-		warn "已存在不同的 secret-guard.ts，旧文件备份为 $(basename "$TARGET").bak-$STAMP"
+	if [ "$TARGET" -ef "$SOURCE" ]; then
+		# 之前用 --link 装过：目标就是仓库里的同一个文件，再 cp 会被 cp 拒绝（"same file"）
+		# 并以非零退出码把整个安装脚本带走。这里直接跳过，链接保持不动。
+		say "✅ 扩展已是本仓库的同一文件（链接），跳过复制: $TARGET"
+	else
+		if [ -f "$TARGET" ] && ! cmp -s "$SOURCE" "$TARGET"; then
+			cp "$TARGET" "$TARGET.bak-$STAMP"
+			warn "已存在不同的 secret-guard.ts，旧文件备份为 $(basename "$TARGET").bak-$STAMP"
+		fi
+		cp "$SOURCE" "$TARGET"
+		say "✅ 扩展: $TARGET"
 	fi
-	cp "$SOURCE" "$TARGET"
-	say "✅ 扩展: $TARGET"
 fi
 
 # ── 2. 规约块 ──────────────────────────────────────────────────────────────
@@ -170,20 +176,24 @@ if [ "$SKIPPED" -gt 0 ]; then
 fi
 
 # ── 3. Claude Code deny 规则（合并）───────────────────────────────────────
+# 清单文件记录“本包到底往 deny 里加过哪些规则”，卸载时只删这些：
+# 否则用户自己写的 Read(.env) 会被当成本包的规则一起删掉。
 CLAUDE_SETTINGS="$HOME/.claude/settings.json"
+CLAUDE_MANIFEST="$HOME/.claude/.secret-guard-deny.json"
 if [ ! -d "$HOME/.claude" ]; then
 	say "ℹ️  未发现 ~/.claude，跳过 Claude Code deny 规则"
 elif ! command -v node >/dev/null 2>&1; then
 	warn "没有 node，跳过 deny 规则合并；可手动把 config/claude-deny.json 合进 $CLAUDE_SETTINGS"
 else
-	node - "$CLAUDE_SETTINGS" "$HERE/config/claude-deny.json" "$STAMP" <<'NODE'
+	node - "$CLAUDE_SETTINGS" "$CLAUDE_MANIFEST" "$HERE/config/claude-deny.json" "$STAMP" <<'NODE'
 const fs = require("node:fs");
 const { dirname } = require("node:path");
-const [settingsPath, fragmentPath, stamp] = process.argv.slice(2);
+const [settingsPath, manifestPath, fragmentPath, stamp] = process.argv.slice(2);
 const fragment = JSON.parse(fs.readFileSync(fragmentPath, "utf8"));
 let settings = {};
+let raw = "";
 if (fs.existsSync(settingsPath)) {
-	const raw = fs.readFileSync(settingsPath, "utf8").trim();
+	raw = fs.readFileSync(settingsPath, "utf8").trim();
 	if (raw) {
 		try {
 			settings = JSON.parse(raw);
@@ -191,16 +201,41 @@ if (fs.existsSync(settingsPath)) {
 			console.error(`警告: ${settingsPath} 不是合法 JSON，未修改（${error.message}）`);
 			process.exit(0);
 		}
-		fs.writeFileSync(`${settingsPath}.bak-${stamp}`, `${raw}\n`);
+	}
+}
+/* 之前装过就沿用旧清单，避免把历史新增的规则“忘”成用户的 */
+let manifest = { version: 1, deny: [] };
+if (fs.existsSync(manifestPath)) {
+	try {
+		const parsed = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+		if (Array.isArray(parsed.deny)) manifest.deny = parsed.deny.filter((rule) => typeof rule === "string");
+	} catch {
+		/* 清单坏了就当没有，下面按本包的片段重建 */
 	}
 }
 settings.permissions = settings.permissions ?? {};
 const deny = Array.isArray(settings.permissions.deny) ? settings.permissions.deny : [];
 const missing = fragment.permissions.deny.filter((rule) => !deny.includes(rule));
-settings.permissions.deny = [...deny, ...missing];
+const nextDeny = [...deny, ...missing];
+const nextManifest = [...new Set([...manifest.deny, ...missing])];
+const manifestSame =
+	nextManifest.length === manifest.deny.length && nextManifest.every((rule, index) => rule === manifest.deny[index]);
+const settingsSame = missing.length === 0 && nextDeny.length === deny.length;
+
+if (settingsSame) {
+	if (!manifestSame || !fs.existsSync(manifestPath)) {
+		fs.writeFileSync(manifestPath, `${JSON.stringify({ version: 1, deny: nextManifest }, null, 2)}\n`);
+	}
+	console.log(`ℹ️  Claude Code deny: 已是最新（共 ${deny.length} 条），未改动 ${settingsPath}`);
+	process.exit(0);
+}
+
+if (raw) fs.writeFileSync(`${settingsPath}.bak-${stamp}`, `${raw}\n`);
+settings.permissions.deny = nextDeny;
 fs.mkdirSync(dirname(settingsPath), { recursive: true });
 fs.writeFileSync(settingsPath, `${JSON.stringify(settings, null, 2)}\n`);
-console.log(`✅ Claude Code deny: 新增 ${missing.length} 条，共 ${settings.permissions.deny.length} 条`);
+fs.writeFileSync(manifestPath, `${JSON.stringify({ version: 1, deny: nextManifest }, null, 2)}\n`);
+console.log(`✅ Claude Code deny: 新增 ${missing.length} 条，共 ${nextDeny.length} 条（清单记录 ${nextManifest.length} 条）`);
 NODE
 fi
 

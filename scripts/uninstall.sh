@@ -116,11 +116,13 @@ if [ "$SKIPPED" -gt 0 ]; then
 fi
 
 # ── 3. Claude Code deny 规则 ──────────────────────────────────────────────
+# 只删清单里记录的、当初确实是本包加进去的规则；清单缺失时回退到“与片段取差集”并警告。
 CLAUDE_SETTINGS="$HOME/.claude/settings.json"
+CLAUDE_MANIFEST="$HOME/.claude/.secret-guard-deny.json"
 if [ -f "$CLAUDE_SETTINGS" ] && command -v node >/dev/null 2>&1; then
-	node - "$CLAUDE_SETTINGS" "$HERE/config/claude-deny.json" "$STAMP" <<'NODE'
+	node - "$CLAUDE_SETTINGS" "$CLAUDE_MANIFEST" "$HERE/config/claude-deny.json" "$STAMP" <<'NODE'
 const fs = require("node:fs");
-const [settingsPath, fragmentPath, stamp] = process.argv.slice(2);
+const [settingsPath, manifestPath, fragmentPath, stamp] = process.argv.slice(2);
 const fragment = JSON.parse(fs.readFileSync(fragmentPath, "utf8"));
 const raw = fs.readFileSync(settingsPath, "utf8");
 let settings;
@@ -130,17 +132,36 @@ try {
 	console.error(`警告: ${settingsPath} 不是合法 JSON，未修改（${error.message}）`);
 	process.exit(0);
 }
+
+let ours = null;
+if (fs.existsSync(manifestPath)) {
+	try {
+		const parsed = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+		if (Array.isArray(parsed.deny)) ours = new Set(parsed.deny.filter((rule) => typeof rule === "string"));
+	} catch {
+		/* 清单坏了，走下面的回退分支 */
+	}
+}
+if (!ours) {
+	ours = new Set(fragment.permissions.deny);
+	console.error(
+		"警告: 没找到 deny 清单（.secret-guard-deny.json），回退为与 config/claude-deny.json 取差集；" +
+			"若其中有你自己写的同名规则，它们也会被删掉，请事后检查",
+	);
+}
+
 const deny = Array.isArray(settings.permissions?.deny) ? settings.permissions.deny : [];
-const ours = new Set(fragment.permissions.deny);
 const kept = deny.filter((rule) => !ours.has(rule));
 const removed = deny.length - kept.length;
 if (removed === 0) {
+	if (fs.existsSync(manifestPath)) fs.rmSync(manifestPath);
 	console.log("ℹ️  Claude Code deny: 没有本包写入的规则，跳过");
 	process.exit(0);
 }
 fs.writeFileSync(`${settingsPath}.bak-${stamp}`, `${raw}\n`);
 settings.permissions.deny = kept;
 fs.writeFileSync(settingsPath, `${JSON.stringify(settings, null, 2)}\n`);
+fs.rmSync(manifestPath, { force: true });
 console.log(`🗑  Claude Code deny: 移除 ${removed} 条，剩余 ${kept.length} 条`);
 NODE
 else

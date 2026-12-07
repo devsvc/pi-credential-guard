@@ -44,11 +44,24 @@ const SECRET_FILE_PATTERNS = [
 ];
 
 /**
- * 单个词是否“会把文件整份吐出来”的命令。
- * 是否真的打出了凭据文件由 looksLikeDumpOfSecretFile() 按“同一个命令片段里的操作数”判断，
- * 单看命令里出现过 head/cat 就拦会把 `git status | head -20` 也拦住。
+ * 会把文件内容整份吐出来的命令（只有在“命令位置”上才判定）。
+ * cut 故意不收：`cut -d= -f1 .env` 正是被鼓励的“只看键名”写法。
  */
-const DUMP_COMMAND_WORD = /^(cat|bat|batcat|less|more|head|tail|strings|xxd|od|base64|nl|dd|tac|type|get-content)$/i;
+const DUMP_COMMAND_WORD =
+	/^(cat|bat|batcat|less|more|head|tail|strings|xxd|od|base64|nl|dd|tac|rev|type|get-content|sed|awk|gawk|mawk|grep|egrep|fgrep|rg|ag|sort|uniq|paste|column|diff|expand|unexpand|fold)$/i;
+
+/** 命令位置上的包装词：真正执行的是它后面的命令（`sudo cat .env` 与 `cat .env` 等价） */
+const COMMAND_WRAPPER = /^(sudo|doas|command|builtin|exec|nohup|time|nice|ionice|stdbuf|xargs|watch|env)$/i;
+
+/** 容器运行时：`docker exec <container> cat .env` 里容器名之后才是命令 */
+const CONTAINER_CLI = /^(docker|podman|nerdctl|kubectl|k)$/i;
+
+/**
+ * 已知的会话记录目录：这些 `.jsonl` 里可能含有已经被写进去的凭据。
+ * 只认这几个目录，避免把项目里恰好叫 sessions/ 的样例数据也拦掉。
+ */
+const SESSION_DIR =
+	/\/(\.pi\/agent\/sessions|\.claude\/projects|\.claude\/sessions|\.codex\/sessions|\.config\/opencode\/sessions)\//;
 
 /**
  * 示例/模板类 .env 按约定只有键名、没有值：读写放行。
@@ -84,32 +97,6 @@ function isEnvSecretKey(key: string): boolean {
 	return ENV_SECRET_KEY.test(key) || ENV_SECRET_KEY_GLUED.test(key);
 }
 
-/**
- * “已知凭据变量名”集合（大写）：.env 里的凭据键 + process.env 里的凭据键。
- * 用于判断 `echo $X > f` 里的 $X 是否真的是一个凭据，而不是代码里恰好叫 key/token 的变量。
- */
-function knownSecretVariableNames(cwd: unknown): Set<string> {
-	const names = new Set<string>();
-	const base = typeof cwd === "string" && cwd.length > 0 ? cwd : process.cwd();
-	try {
-		for (const path of envFileCandidates(base)) {
-			if (!existsSync(path)) continue;
-			for (const line of readFileSync(path, "utf8").split(/\r?\n/)) {
-				const match = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/.exec(line.trim());
-				if (match && SECRET_KEY.test(match[1])) names.add(match[1].toUpperCase());
-			}
-		}
-	} catch {
-		/* 读不到就当没有 */
-	}
-	for (const key of Object.keys(process.env)) {
-		if (isEnvSecretKey(key)) names.add(key.toUpperCase());
-	}
-	return names;
-}
-
-/** 把整个环境整份打出来的命令（由 dumpsEnvironment() 按分段判定，不再用宽泛正则） */
-
 /** 太短的值不脱敏，否则正常输出会被大面积误伤 */
 const MIN_SECRET_LEN = 6;
 
@@ -137,9 +124,23 @@ const REDACTED = "***";
 
 /* ──────────────────────────── 读取 .env ──────────────────────────── */
 
-type Cache = { path: string; mtimeMs: number; values: string[] };
+type Cache = { path: string; mtimeMs: number; values: string[]; keys: string[] };
 
 const caches = new Map<string, Cache>();
+
+/** 缓存路径数上限：进程长期运行时不让它无限增长 */
+const CACHE_LIMIT = 8;
+
+/** 把缓存项变成“最近使用”（Map 的插入顺序就是淘汰顺序） */
+function rememberCache(entry: Cache): void {
+	caches.delete(entry.path);
+	caches.set(entry.path, entry);
+	while (caches.size > CACHE_LIMIT) {
+		const oldest = caches.keys().next();
+		if (oldest.done) break;
+		caches.delete(oldest.value);
+	}
+}
 
 /** “未加载到任何凭据值”只提示一次，避免每条工具调用都弹窗 */
 let warnedNoSecrets = false;
@@ -157,13 +158,14 @@ function envFileCandidates(cwd: string): string[] {
 	return files;
 }
 
-function parseEnvFile(path: string): string[] {
+function parseEnvFile(path: string): { values: string[]; keys: string[] } {
 	const values: string[] = [];
+	const keys: string[] = [];
 	let text: string;
 	try {
 		text = readFileSync(path, "utf8");
 	} catch {
-		return values;
+		return { values, keys };
 	}
 	for (const rawLine of text.split(/\r?\n/)) {
 		const line = rawLine.trim();
@@ -171,6 +173,9 @@ function parseEnvFile(path: string): string[] {
 		const match = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(line);
 		if (!match) continue;
 		if (!SECRET_KEY.test(match[1])) continue;
+		/* 键名本身就是“已知凭据变量”，与值是否可用无关（值型判断在下面） */
+		const key = match[1].toUpperCase();
+		if (!keys.includes(key)) keys.push(key);
 		let value = match[2].trim();
 		if (
 			(value.length >= 2 && value.startsWith('"') && value.endsWith('"')) ||
@@ -184,7 +189,7 @@ function parseEnvFile(path: string): string[] {
 		if (PLACEHOLDER_VALUES.has(value.toLowerCase())) continue;
 		if (!values.includes(value)) values.push(value);
 	}
-	return values;
+	return { values, keys };
 }
 
 /** 路径型的值不是凭据（SSH_AUTH_SOCK、KEY_PATH 之类） */
@@ -213,15 +218,16 @@ function secretValues(cwd: unknown): string[] {
 	return collected.sort((a, b) => b.length - a.length);
 }
 
-/** .env 里的凭据值 */
-function envFileSecrets(cwd: unknown): string[] {
+/** .env 里的凭据值 + 已知凭据变量名（按 mtime 缓存，$CACHE_LIMIT 条为上限的 LRU） */
+function envFileData(cwd: unknown): { values: string[]; keys: string[] } {
 	const base = typeof cwd === "string" && cwd.length > 0 ? cwd : process.cwd();
-	const collected: string[] = [];
+	const values: string[] = [];
+	const keys: string[] = [];
 	let files: string[];
 	try {
 		files = envFileCandidates(base);
 	} catch {
-		return collected;
+		return { values, keys };
 	}
 	for (const path of files) {
 		if (!existsSync(path)) continue;
@@ -232,11 +238,24 @@ function envFileSecrets(cwd: unknown): string[] {
 			continue;
 		}
 		const cached = caches.get(path);
-		const values = cached && cached.mtimeMs === mtimeMs ? cached.values : parseEnvFile(path);
-		caches.set(path, { path, mtimeMs, values });
-		for (const value of values) if (!collected.includes(value)) collected.push(value);
+		const entry: Cache = cached && cached.mtimeMs === mtimeMs ? cached : { path, mtimeMs, ...parseEnvFile(path) };
+		rememberCache(entry);
+		for (const value of entry.values) if (!values.includes(value)) values.push(value);
+		for (const key of entry.keys) if (!keys.includes(key)) keys.push(key);
 	}
-	return collected;
+	return { values, keys };
+}
+
+/** .env 里的凭据值 */
+function envFileSecrets(cwd: unknown): string[] {
+	return envFileData(cwd).values;
+}
+
+/** .env 的凭据键名 + process.env 的凭据键名（值不进缓存之外任何地方） */
+function knownSecretVariableNames(cwd: unknown): Set<string> {
+	const names = new Set<string>(envFileData(cwd).keys);
+	for (const key of Object.keys(process.env)) if (isEnvSecretKey(key)) names.add(key.toUpperCase());
+	return names;
 }
 
 /* ──────────────────────────── 判断 ──────────────────────────── */
@@ -245,9 +264,9 @@ function isSecretPath(path: string): boolean {
 	if (/\/proc\/(self|\d+)\/environ\b/.test(path)) return true;
 	const name = basename(path);
 	if (!SECRET_FILE_PATTERNS.some((pattern) => pattern.test(name))) {
-		// pi 的会话记录（*.jsonl）里可能含有已被写进去的凭据
+		// pi / Claude Code 的会话记录（*.jsonl）里可能含有已被写进去的凭据
 		const normalized = path.replace(/\\/g, "/").toLowerCase();
-		return normalized.endsWith(".jsonl") && normalized.includes("sessions");
+		return normalized.endsWith(".jsonl") && SESSION_DIR.test(normalized);
 	}
 	return true;
 }
@@ -260,6 +279,9 @@ function isSecretPath(path: string): boolean {
 function isSecretOperand(token: string): boolean {
 	/* 通配还原：*.env / **\/.env / .env* / .env.* 都当成 .env 一类的凭据文件 */
 	const forms = new Set([token, token.replace(/^\*+\./, ".").replace(/^\*+\//, "")]);
+	/* git 的 rev:path 写法（git show HEAD:.env）剥掉前面的 rev 再看 */
+	const colon = token.indexOf(":");
+	if (colon > 0 && /^[A-Za-z0-9._~^\/-]+$/.test(token.slice(0, colon))) forms.add(token.slice(colon + 1));
 	for (const form of [...forms]) forms.add(form.replace(/\*+$/, "").replace(/\.$/, ""));
 	for (const form of forms) {
 		if (form.length === 0 || !isSecretPath(form)) continue;
@@ -288,19 +310,104 @@ function segmentWords(segment: string): string[] {
 }
 
 /**
+ * 一条命令里真正“被执行的命令词”的下标：跳过 VAR=1 赋值、sudo/time/xargs 这类包装词、
+ * `--`，以及 `docker exec <container>` / `kubectl exec <pod>` 里的容器名。
+ * 这样 `sudo cat .env`、`docker exec app cat .env` 能拦，而 `echo cat .env` 不再误伤。
+ */
+function commandPosition(words: string[]): number {
+	let i = 0;
+	while (i < words.length) {
+		const word = words[i];
+		if (word === "--" || COMMAND_WRAPPER.test(word)) {
+			i++;
+			continue;
+		}
+		/* 环境变量赋值前缀：VAR=1 cmd */
+		if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(word)) {
+			i++;
+			continue;
+		}
+		if (CONTAINER_CLI.test(word)) {
+			i++;
+			if (/^(exec|run)$/i.test(words[i] ?? "")) i++;
+			while (i < words.length && words[i].startsWith("-")) i++; // exec 的选项
+			if (words[i] === "--") i++;
+			/* 容器名：不像命令词就跳过 */
+			const candidate = words[i] ?? "";
+			if (candidate && !DUMP_COMMAND_WORD.test(candidate) && !/^(sh|bash|zsh|env|printenv|set)$/i.test(candidate)) i++;
+			continue;
+		}
+		break;
+	}
+	return i;
+}
+
+/** git 的哪个子命令会打印文件内容（`git status` 不会，`git log --oneline` 也不会） */
+function gitPrintsContent(words: string[]): boolean {
+	let sub = "";
+	for (let i = 0; i < words.length; i++) {
+		const word = words[i];
+		/* -c key=value / -C <dir> 这类带值的选项，后面的参数不是子命令 */
+		if (/^(-c|-C|--git-dir|--work-tree|--namespace)$/i.test(word)) {
+			i++;
+			continue;
+		}
+		if (word.startsWith("-")) continue;
+		/* 配置赋值（core.pager=cat）也不是子命令 */
+		if (/^[A-Za-z_][A-Za-z0-9_.-]*=/.test(word)) continue;
+		sub = word;
+		break;
+	}
+	if (!sub) return false;
+	if (/^(show|diff|blame|cat-file|grep)$/i.test(sub)) return true;
+	/* git log 只有带 -p / --patch / -u 才输出补丁内容 */
+	return /^log$/i.test(sub) && words.some((word) => /^(-p|--patch|-u|--full-diff|-U\d*)$/.test(word));
+}
+
+/**
+ * “只看键名”的正确姿势：输出由命令自己切出，与文件里的值无关。
+ * 只认文档里写过的几种：grep 的 -o 加行首字符类、grep 的 -c/-l/-q/-L、
+ * sed 把等号之后全删的写法、awk 用 -F= 只打第一列。
+ * （这里不能写那些写法的原文：它们含有星号紧跟斜杠，会提前结束块注释，把整个扩展弄成语法错误。）
+ */
+function showsOnlyKeys(head: string, words: string[]): boolean {
+	const joined = words.join(" ");
+	if (/^(grep|egrep|fgrep|rg|ag)$/i.test(head)) {
+		/* 只数条数 / 只问存在性 / 只列文件名：都不输出文件内容 */
+		if (words.some((word) => /^(-c|-l|-L|-q|--count|--files-with-matches|--files-without-match|--quiet|--silent)$/.test(word)))
+			return true;
+		/* grep -o '^[A-Za-z_]*='：锚定行首的字符类，只可能匹配到值之前那一段 */
+		const at = words.findIndex((word) => /^(-o|--only-matching)$/.test(word));
+		return at >= 0 && /^\^\[[A-Za-z0-9_\\\]-]*\][*+?]?=?$/.test(words[at + 1] ?? "");
+	}
+	if (/^sed$/i.test(head)) return /s\/=[^/]*\/\/|s\/=.*\/\/$/.test(joined);
+	if (/^(awk|gawk|mawk)$/i.test(head)) return /-F\s*['"]?=['"]?/.test(joined) && /\$1\b/.test(joined);
+	return false;
+}
+
+/** 段里的重定向是否全都指向 /dev/null（`cat .env >/dev/null` 只是探测存在性，不泄露内容） */
+function onlyDevNullRedirects(segment: string): boolean {
+	const targets = [...segment.matchAll(/(?:^|[^0-9&])>>?\s*([^\s;|&)]+)/g)].map((match) => match[1]);
+	return targets.length > 0 && targets.every((target) => target === "/dev/null");
+}
+
+/**
  * 是否在“把凭据文件整份打印”。
- * 要求：同一个命令片段里，dump 命令后面跟着一个真正的凭据文件操作数。
+ * 要求：同一个命令片段里，命令位置上的 dump 命令后面跟着一个真正的凭据文件操作数。
  * 这样 `git status --ignored | head -20; find . -iname '*.env'` 不再误拦。
  */
 function looksLikeDumpOfSecretFile(command: string): boolean {
 	for (const segment of commandSegments(command)) {
 		const words = segmentWords(segment);
-		for (let i = 0; i < words.length && i < 3; i++) {
-			if (!DUMP_COMMAND_WORD.test(words[i])) continue;
-			for (let j = i + 1; j < words.length; j++) {
-				if (isSecretOperand(words[j])) return true;
-			}
-			break;
+		const at = commandPosition(words);
+		if (at >= words.length) continue;
+		const head = words[at];
+		const dumps = DUMP_COMMAND_WORD.test(head) || (/^git$/i.test(head) && gitPrintsContent(words.slice(at + 1)));
+		if (!dumps) continue;
+		if (showsOnlyKeys(head, words)) continue;
+		if (onlyDevNullRedirects(segment)) continue;
+		for (let i = at + 1; i < words.length; i++) {
+			if (isSecretOperand(words[i])) return true;
 		}
 	}
 	return false;
@@ -402,14 +509,32 @@ function redactText(text: string, values: string[]): string {
 	return result;
 }
 
+/**
+ * 深度脱敏。只在真的替换了东西时才返回新容器，否则返回原引用：
+ * 调用方（tool_result 钩子）靠引用比较就能知道“这次要不要向 pi 上报变更”，
+ * 也能避免把没改动的 details/structuredContent 整份拷贝一遍。
+ */
 function redactDeep(value: unknown, values: string[], depth = 0): unknown {
 	if (depth > 8 || value == null) return value;
 	if (typeof value === "string") return redactText(value, values);
-	if (Array.isArray(value)) return value.map((item) => redactDeep(item, values, depth + 1));
+	if (Array.isArray(value)) {
+		let changed = false;
+		const next = value.map((item) => {
+			const redacted = redactDeep(item, values, depth + 1);
+			if (redacted !== item) changed = true;
+			return redacted;
+		});
+		return changed ? next : value;
+	}
 	if (typeof value === "object") {
-		const out: Record<string, unknown> = {};
-		for (const [key, item] of Object.entries(value as Record<string, unknown>)) out[key] = redactDeep(item, values, depth + 1);
-		return out;
+		let changed = false;
+		const next: Record<string, unknown> = {};
+		for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+			const redacted = redactDeep(item, values, depth + 1);
+			if (redacted !== item) changed = true;
+			next[key] = redacted;
+		}
+		return changed ? next : value;
 	}
 	return value;
 }
@@ -501,7 +626,9 @@ export default function (pi: ExtensionAPI) {
 		const values = secretValues(ctx.cwd);
 		if (values.length === 0) return undefined;
 
-		/* 兜底：任何工具输出里的凭据值都替换掉（工具结果在写入会话记录之前就会经过这里） */
+		/* 兜底：任何工具输出里的凭据值都替换掉（工具结果在写入会话记录之前就会经过这里）。
+		 * details 同样会被 pi 写进会话记录（createToolResultMessage → appendMessage → JSON.stringify），
+		 * 所以它必须和 content / structuredContent 一样过一遍。 */
 		let changed = false;
 		const content = (event.content ?? []).map((part) => {
 			if (!part || part.type !== "text" || typeof part.text !== "string") return part;
@@ -510,14 +637,14 @@ export default function (pi: ExtensionAPI) {
 			changed = true;
 			return { ...part, text };
 		});
+		const details = redactDeep(event.details, values);
+		if (details !== event.details) changed = true;
+		const structuredContent = redactDeep(event.structuredContent, values);
+		if (structuredContent !== event.structuredContent) changed = true;
 		if (!changed) return undefined;
 
 		if (ctx.hasUI) ctx.ui.notify("secret-guard 已脱敏：工具输出含凭据值", "warning");
-		return {
-			content,
-			details: event.details,
-			structuredContent: redactDeep(event.structuredContent, values),
-		};
+		return { content, details, structuredContent };
 	});
 
 	pi.registerCommand("secret-guard", {
@@ -545,12 +672,17 @@ export default function (pi: ExtensionAPI) {
 export const __internals = {
 	SECRET_FILE_PATTERNS,
 	SAFE_ENV_NAME,
+	SESSION_DIR,
 	DUMP_COMMAND_WORD,
 	ENV_SECRET_KEY,
 	ENV_SECRET_KEY_GLUED,
 	isSecretPath,
 	isSecretOperand,
+	commandPosition,
+	gitPrintsContent,
+	showsOnlyKeys,
 	pipesSecretVarToTee,
+	cacheSize: () => caches.size,
 	looksLikeDumpOfSecretFile,
 	dumpsEnvironment,
 	writesSecretVarToFile,
