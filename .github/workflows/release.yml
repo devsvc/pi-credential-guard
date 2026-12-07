@@ -1,0 +1,76 @@
+name: release
+
+# 打 tag（v1.2.3）或手动触发时发布到 npmjs。
+# 认证走 npm 的 Trusted Publishing（OIDC），仓库里不存任何长期 token：
+#   - 需要 npmjs 上给这个包配过 Trusted Publisher（Owner/Repository/Workflow filename）
+#   - 工作流必须带 id-token: write
+#   - 不要设 NODE_AUTH_TOKEN，否则会绕过 OIDC
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: 只跑检查，不真正发布
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write # Trusted Publishing + provenance 用
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: publish to npmjs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Trusted Publishing 需要 npm >= 11.5.1；用带新版 npm 的 Node，并显式升级一次兜底。
+      # 故意不传 registry-url：setup-node 会往 .npmrc 写 `_authToken=${NODE_AUTH_TOKEN}`，
+      # 而 OIDC 发布要求没有 token。registry 由 package.json 的 publishConfig 固定。
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Upgrade npm
+        run: |
+          npm install -g npm@latest
+          node --version
+          npm --version
+
+      # 版本与 tag 必须一致，避免把 1.0.1 的代码发成 1.0.0
+      - name: Check tag matches package.json
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          version="$(node -p "require('./package.json').version")"
+          if [ "$tag" != "$version" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} 与 package.json 的版本 ${version} 不一致"
+            exit 1
+          fi
+          echo "tag ${GITHUB_REF_NAME} 与 package.json 一致"
+
+      - name: Run self-test
+        run: node --experimental-strip-types tests/self-test.ts
+
+      - name: Shell syntax check
+        run: bash -n scripts/*.sh tests/scripts-test.sh
+
+      - name: Run scripts-test
+        run: bash tests/scripts-test.sh
+
+      - name: Publish
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry-run) }}
+        run: |
+          # 已发布的版本不重复发：直接失败，避免 tag 重打时误覆盖
+          published="$(npm view "$(node -p "require('./package.json').name")@$(node -p "require('./package.json').version")" version 2>/dev/null || true)"
+          if [ -n "$published" ]; then
+            echo "::error::$(node -p "require('./package.json').name")@$published 已经在 npmjs 上，跳过发布"
+            exit 1
+          fi
+          npm publish --provenance --access public --tag latest

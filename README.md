@@ -129,6 +129,30 @@ bash scripts/uninstall.sh
 
 删扩展（若有 `.bak` 则恢复）、删各指令文件里的标记块（文件因此变空则删除）、按 `~/.claude/.secret-guard-deny.json` 清单移除**本包实际新增**的 deny 规则（清单缺失时回退到与 `config/claude-deny.json` 取差集，并在 stderr 警告）。与安装同理：标记不平衡的文件会被跳过并以非零退出码报告。卸载后同样需要重启 agent。
 
+## 发布（维护者）
+
+打 tag 时 CI 自动发布到 npmjs（`.github/workflows/release.yml`）。认证用 npm 的 **Trusted Publishing（OIDC）**：仓库里不存任何长期 token，发布时由 GitHub 向 npm 申请短期凭证，并自动生成 provenance 存证。
+
+**首次发布只能手动**（npm 要求包先存在，才能给包配 Trusted Publisher）：
+
+```bash
+npm login --registry https://registry.npmjs.org/   # 本机默认 registry 是内网 Verdaccio，必须显式指定
+npm publish                                        # publishConfig 已固定 npmjs + public
+```
+
+然后到 npmjs 上配可信发布：包的 **Settings → Trusted Publisher → GitHub Actions**，
+填 Owner `devsvc`、Repository `pi-secret-guard`、Workflow filename `release.yml`，Environment 留空。
+
+以后发版：
+
+```bash
+npm version patch       # 或 minor / major：改 package.json、提交、打 tag
+git push --follow-tags  # tag 推送触发 release.yml
+```
+
+工作流依次：校验 tag 与 `package.json` 版本一致 → 跑自检与脚本测试 → 用 `npm publish --provenance` 发布。
+版本已存在时直接报错退出，不会覆盖。想只验证流程不真正发布，在 Actions 里 **Run workflow** 并勾上 `dry-run`。
+
 ## License
 
 [MIT](LICENSE)
