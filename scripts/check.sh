@@ -71,7 +71,13 @@ for f in "${TARGETS[@]}"; do
 		continue
 	fi
 	ACTUAL="$(mktemp)"
-	awk -v b="$BEGIN" -v e="$END" '$0 == b { keep = 1 } keep { print } $0 == e { keep = 0 }' "$f" >"$ACTUAL"
+	# 行尾 \r 一律去掉再比较：否则 CRLF 保存过的指令文件会被误报成“块内容与包内不同”
+	awk -v b="$BEGIN" -v e="$END" '
+		{ line = $0; sub(/\r$/, "", line) }
+		line == b { keep = 1 }
+		keep { print line }
+		line == e { keep = 0 }
+	' "$f" >"$ACTUAL"
 	if cmp -s "$EXPECTED" "$ACTUAL"; then
 		ok "与包内一致：$f"
 	else

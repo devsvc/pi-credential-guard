@@ -31,6 +31,7 @@ setup() {
 
 install_run() { HOME="$HOME_DIR" PI_AGENT_DIR="$HOME_DIR/agent" bash "$HERE/scripts/install.sh" >/dev/null 2>&1; }
 uninstall_run() { HOME="$HOME_DIR" PI_AGENT_DIR="$HOME_DIR/agent" bash "$HERE/scripts/uninstall.sh" >/dev/null 2>&1; }
+check_run() { HOME="$HOME_DIR" PI_AGENT_DIR="$HOME_DIR/agent" bash "$HERE/scripts/check.sh" >/dev/null 2>&1; }
 count() { grep -cF -- "$2" "$1" 2>/dev/null || true; }
 # ── 1. 平衡标记：原位替换，幂等，不重复块 ────────────────────────────────
 setup balanced
@@ -82,6 +83,8 @@ install_run
 check "CRLF：退出 0" "$?" "0"
 check "CRLF：只有一个块" "$(count "$AGENTS" "$BEGIN")" "1"
 check "CRLF：块外内容保留" "$(count "$AGENTS" "KEEP-TAIL")" "1"
+check_run
+check "CRLF：check.sh 也认为一致（不会误报）" "$?" "0"
 
 # ── 结果 ─────────────────────────────────────────────────────────────────
 printf '\n共 %d 项，失败 %d 项\n' "$((pass + fail))" "$fail"

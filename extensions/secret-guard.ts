@@ -7,8 +7,12 @@
  *   1. tool_call  —— 拦在发生之前
  *      · 参数里出现 .env 或系统环境变量中的凭据明文（把密码抄进命令 / 写进文件）
  *      · read 直接读凭据文件（.env / .session / auth.json / ~/.ssh/id_* / /proc/<pid>/environ …）
- *      · bash 用 cat/head/base64 之类把凭据文件整份打出来
+ *      · bash 用 cat/head/base64 之类把凭据文件整份打出来（.env* / .env.production 同样算）
  *      · bash 把整个环境整份打出来（env / printenv / set / Get-ChildItem Env: …）
+ *      · bash 把已知凭据变量重定向 / tee 到文件（把值落盘）
+ *
+ *      路径类与命令类这四条不依赖“知道值”，所以即使一个凭据值都没加载到也照常生效；
+ *      只有“明文入参”与下面的输出脱敏需要知道值。
  *
  *   2. tool_result —— 兜住所有没想到的路径
  *      把凭据值从任何工具输出里替换成 ***（git log -p、cat 日志、异常栈……）
@@ -18,6 +22,7 @@
  *   · .env   ：键名含 pass/pwd/secret/token/key/credential/private/auth
  *   · 环境变量：键名里凭据词必须是一个完整段（ZENTAO_PASSWORD ✓，PWD/SSH_AUTH_SOCK ✗）
  * 路径型的值（/tmp/… 、C:\…）不当凭据，否则正常输出会被打得满目疮痍。
+ * 示例/模板类 .env（.env.example / .env.sample / .env.template / .env.dist）只有键名：读写放行，打印仍拦。
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";

@@ -6,18 +6,20 @@
 
 装上以后：
 
-- `cat .env`、`head .env`、`base64 .env`、`read .env` 会被**拦下**，并给出"只看键名"的替代做法；
+- `cat .env`、`cat .env.production`、`cat .env*`、`head -5 .env.local`、`base64 .env`、`read .env` 会被**拦下**，并给出"只看键名"的替代做法；
 - `env`、`printenv`、裸 `set`、`export -p`、`Get-ChildItem Env:` 这类**整份打印环境变量**会被拦；
 - 工具参数里出现 `.env` 或环境变量里的**凭据明文**（抄进命令、写进文件）会被拦；
-- 把凭据变量**重定向/tee 落到文件**会被拦；
+- 把凭据变量**重定向/tee 落到文件**会被拦（`echo $DB_PASSWORD > f`、`… | tee -a log`）；
 - 任何工具输出里出现的凭据值会被**脱敏成 `***`**（在写入会话记录之前完成）。
 
-同时它刻意**不挡**正确姿势：`set -a; source .env; set +a`、`$VAR` / `$env:VAR` 单变量引用、`env | cut -d= -f1`、`set -e`、`env VAR=1 cmd`。
+同时它刻意**不挡**正确姿势：`set -a; source .env; set +a`、`$VAR` / `$env:VAR` 单变量引用、`env | cut -d= -f1`、`set -e`、`env VAR=1 cmd`、`.env.example` / `.env.sample` / `.env.template` / `.env.dist` 的读写。
 
 ## 它保护什么
 
 **凭据文件**（读取、`cat`/`head`/`tail`/`base64`/`strings` 整份打印、写入都拦）：
-`.env`、`.env.*`、`.session`、`auth.json`、`id_rsa`/`id_ed25519`、`*.pem`/`*.key`/`*.p12`、`.netrc`、`.npmrc`、`.pypirc`、`.git-credentials`、pi 的 `sessions/**`、`/proc/<pid>/environ`。
+`.env`、`.env.*`（示例/模板类例外，见下）、`.session`、`auth.json`、`id_rsa`/`id_ed25519`、`*.pem`/`*.key`/`*.p12`、`.netrc`、`.npmrc`、`.pypirc`、`.git-credentials`、pi 的 `sessions/**`、`/proc/<pid>/environ`。
+
+**示例文件例外**：`.env.example` / `.env.sample` / `.env.template` / `.env.dist` 按约定只有键名没有值，`read`/`write`/`edit` 放行；`cat .env.example` 这类**打印仍然拦**——"不打印 env 文件"这条边界保持单一。
 
 **环境变量**：键名里凭据词是独立一段（`FOO_PASSWORD`、`OPENAI_API_KEY`、`AWS_SECRET_ACCESS_KEY`）或粘连/驼峰结尾（`XXXTOKEN`、`myToken`、`awsSecretKey`）。
 
@@ -33,7 +35,7 @@ bash ~/pi-secret-guard/scripts/install.sh
 # 重启 pi / ThinkRail 后生效，新会话里执行 /secret-guard 验证
 ```
 
-`install.sh` 做三件事，可重复执行（第二次是**替换**而不是追加）：
+`install.sh` 做三件事，可重复执行（第二次是**替换**而不是追加）。改动某个指令文件前会先确认它的 `<!-- secret-guard:begin v1 -->` 与 `<!-- secret-guard:end -->` 都在且顺序正确；缺一个就**跳过该文件并报错退出**（退出码非零），不会把标记之后的内容当成自己的块删掉。
 
 | 步骤 | 目标 | 行为 |
 |---|---|---|
@@ -51,7 +53,8 @@ bash ~/pi-secret-guard/scripts/install.sh
 > ```bash
 > npm run link    # = bash scripts/install.sh --link
 > npm run check   # 一致 / 已断开 / 未安装
-> npm test        # 47 项自检
+> npm test        # 76 项自检
+> npm run test:scripts   # 19 项安装/卸载脚本回归
 > ```
 
 ### 方式二：作为 pi 包
@@ -75,24 +78,30 @@ pi install git:<this-repo-url>@v1
 ## 验证
 
 ```bash
-npm test          # node --experimental-strip-types tests/self-test.ts
-npm run check     # bash scripts/check.sh，判断本机安装是否与仓库一致
+npm test              # node --experimental-strip-types tests/self-test.ts（跨平台）
+npm run test:scripts  # bash tests/scripts-test.sh（需 bash；临时 HOME，不碰真配置）
+npm run check         # bash scripts/check.sh，判断本机安装是否与仓库一致
 ```
 
-`tests/self-test.ts` 完全自包含：在临时目录造一份**合成**的 `.env`/`.session`/环境变量（不是任何真实凭据），断言 47 项行为（放行正确姿势、各类拦截、输出脱敏、以及"不误伤"），跑完自动清理。不读你的项目，也不依赖 cwd。
+`tests/self-test.ts` 完全自包含：在临时目录造一份**合成**的 `.env`/`.env.example`/`.session`/环境变量（不是任何真实凭据），断言 76 项行为（放行正确姿势、各类拦截、输出脱敏、零凭据值时仍拦截、以及"不误伤"），跑完自动清理。不读你的项目，也不依赖 cwd。
 
-装好后在 agent 里还可以用 `/secret-guard` 查看它加载了几个凭据值、来自哪些文件（不显示值）。
+`tests/scripts-test.sh` 专盯安装/卸载脚本：标记块平衡时原位替换、缺 END 或标记颠倒时**跳过并不改动文件**且退出码非零、CRLF 也能识别。只在 bash 下跑（CI 的 ubuntu/macos 作业）。
+
+装好后在 agent 里还可以用 `/secret-guard` 查看它加载了几个凭据值、来自哪些文件（不显示值）；一个都没加载到时它会把"脱敏与明文检测不会触发"直接写出来。
 
 ## 已知边界
 
 护栏挡的是"手滑与顺手"，不是"故意绕过"：
 
 - 识别靠启发式：**文件名像凭据**、或**变量名里凭据词成段/成后缀**。`ZENTAO_XXX=密码` 这种名字认不出，把密码另存成 `notes.txt` 也认不出。
-- 值短于 6 字符、或等于 `test`/`true`/`changeme` 之类占位值时不脱敏（避免大面积误伤）。
+- **路径类与命令类规则不依赖"知道值"**：即使没找到任何 `.env`、环境变量里也没有凭据键，`read .env`、`cat .env`、`env` 照样拦；但"明文入参检测"与"输出脱敏"需要知道值，此时不会触发（首次拦截和 `/secret-guard` 都会提示）。
+- 值短于 6 字符、或等于 `true`/`false`/`changeme` 之类占位值时不脱敏（避免大面积误伤）。
 - 单变量引用（`$VAR`、`$env:VAR`）放行 —— 那是被鼓励的用法，值靠输出脱敏兜底。
+- 只认固定的一批"整份打印"命令（`cat`/`head`/`tail`/`base64`/`strings`…）：`sed -n '1,99p' .env`、`awk 1 .env`、`sort .env`、`grep '' .env`、`git show HEAD:.env` 这类不在词表里的写法不会被拦。
+- 命令前缀窗口只看前 3 个词，`docker exec app cat .env` 这类容器内命令漏检。
 - **已经泄露过的凭据不会因为装了护栏变安全**：该轮换的仍然要轮换（会话记录已经落盘，删文件不算补救）。
 
-收紧/放宽都集中在 `extensions/secret-guard.ts` 顶部常量：`SECRET_FILE_PATTERNS`、`SECRET_KEY`、`ENV_SECRET_KEY`、`ENV_SECRET_KEY_GLUED`、`MIN_SECRET_LEN`。
+收紧/放宽都集中在 `extensions/secret-guard.ts` 顶部常量：`SECRET_FILE_PATTERNS`、`SAFE_ENV_NAME`、`SECRET_KEY`、`ENV_SECRET_KEY`、`ENV_SECRET_KEY_GLUED`、`MIN_SECRET_LEN`、`PLACEHOLDER_VALUES`。
 
 ## 文档
 
@@ -105,7 +114,7 @@ npm run check     # bash scripts/check.sh，判断本机安装是否与仓库一
 bash scripts/uninstall.sh
 ```
 
-删扩展（若有 `.bak` 则恢复）、删各指令文件里的标记块（文件因此变空则删除）、按 `config/claude-deny.json` 做差集移除 deny 规则。卸载后同样需要重启 agent。
+删扩展（若有 `.bak` 则恢复）、删各指令文件里的标记块（文件因此变空则删除）、按 `config/claude-deny.json` 做差集移除 deny 规则。与安装同理：标记不平衡的文件会被跳过并以非零退出码报告。卸载后同样需要重启 agent。
 
 ## License
 

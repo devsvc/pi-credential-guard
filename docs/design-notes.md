@@ -62,3 +62,29 @@ git diff 4635b4d..HEAD          # HEAD 被当成 head 命令
 
 - 禅道/GitLab 这类外部系统返回的文本是否做 HTML 转义还原，与此扩展无关，但同理：**本地是权威原文，只还原远端**。
 - 单变量引用放行、`printenv VAR` 仍拦：前者是被鼓励的用法，后者语义就是打印，没有必须用的理由。
+
+## 2026-12 补丁：四条边界改动
+
+以下是审查中实测出来的缺陷，都已改成回归用例（`tests/self-test.ts`）。
+
+### `.env.*` 曾经整条泄露
+
+`isSecretOperand` 里有一条"多个点 = 代码属性"的启发式（为了 `card.dataset.key` 这种误报）。但 `.env` 本身就有 1 个点，`.env.production` 是 2 个点、又不带路径分隔符，于是被当成代码属性放行——`cat .env.production`、`cat .env*`、`head -5 .env.local` 全部不拦。
+
+改成：只有"名字不以点开头"的非路径词才当代码属性。点开头的文件一律当文件；通配符则先剥前缀（`*.env`、`**/.env`）再剥尾部（`.env*` → `.env`、`.env.*` → `.env`），再作判定。
+
+### 没加载到凭据值 ≠ 护栏关闭
+
+原来是 `if (values.length === 0) return undefined`——新机器、干净容器、CI 里（没有 `.env`、环境变量里也没有凭据键）整个 `tool_call` 直接返回，连 `read ~/.ssh/id_rsa` 都放行。现在只有依赖"知道值"的两件事（明文入参、输出脱敏）受此影响；路径类与命令类规则无条件执行。`warnedNoSecrets` 保证提示只发一次。
+
+### `tee` 是另一条落盘通道
+
+`writesSecretVarToFile` 只认 `>` / `>>`，而 `commandSegments` 按 `|` 切句，所以 `echo $DB_PASSWORD | tee f` 变量与 `tee` 落在两个片段里，两个条件都不成立。新增 `pipesSecretVarToTee`：按 `; && || 换行` 切管道、管道内再按 `|` 切段，只有同一管道里 `tee` 左边的段出现已知凭据变量才拦（`tee /dev/null` 与 `echo hi | tee f` 放行）。
+
+### `.env.example` 不是凭据
+
+`^\.env(\..+)?$` 把 `.env.example` / `.env.sample` / `.env.template` / `.env.dist` 也当凭据文件，于是"照着补一个示例文件""读示例文件看该配哪些键"都被拦。现在这四类后缀在 `read`/`write`/`edit` 上放行（`SAFE_ENV_NAME`）；**打印仍然拦**——保持"不打印 env 文件"这条边界单一，而不是把它变成两条。
+
+### 安装/卸载脚本：标记不平衡就不许动
+
+两个脚本原来只看 `grep -qF BEGIN` 就从 BEGIN 删到 END，缺 END 时会连用户的其余内容一起删。现在先取两端行号（比较前去掉行尾 `\r`，CRLF 文件也能认），要求两端都在且 END 不早于 BEGIN，否则跳过该文件、继续处理其它目标、最后以非零退出码报告。回归在 `tests/scripts-test.sh`（临时 HOME，不碰真配置）。
