@@ -2,7 +2,7 @@
 
 **让凭据进不了 agent 的上下文。**
 
-> npm 包名：`pi-credential-guard`；GitHub 仓库：`devsvc/pi-secret-guard`。扩展文件、`/secret-guard` 命令、规约标记块与 deny 清单都沿用原名 `secret-guard`（改名会打断已装好的机器）。
+> npm 包名：`pi-credential-guard`；GitHub 仓库：`devsvc/pi-credential-guard`。扩展文件、`/secret-guard` 命令、规约标记块与 deny 清单都沿用原名 `secret-guard`（改名会打断已装好的机器）。
 
 一个 [pi](https://github.com/earendil-works/pi) 扩展 + 一组各 agent 通用的使用规约。起因很具体：让 agent 帮忙调接口时，它为了"看看有哪些配置项"，直接 `cat .env` 把密码打进对话，又抄进了临时脚本 —— 这类手滑靠自觉防不住，于是改成机器强制。
 
@@ -38,8 +38,8 @@
 ### 方式一：装到本机（推荐，同时覆盖 pi 与 ThinkRail）
 
 ```bash
-git clone git@github.com:devsvc/pi-secret-guard.git ~/pi-secret-guard
-bash ~/pi-secret-guard/scripts/install.sh
+git clone git@github.com:devsvc/pi-credential-guard.git ~/pi-credential-guard
+bash ~/pi-credential-guard/scripts/install.sh
 # 重启 pi / ThinkRail 后生效，新会话里执行 /secret-guard 验证
 ```
 
@@ -72,7 +72,7 @@ bash ~/pi-secret-guard/scripts/install.sh
 # npm（公开包）
 pi install npm:pi-credential-guard
 # 或者直接从 git 装（打 tag 的版本）
-pi install git:git@github.com:devsvc/pi-secret-guard.git@v1.0.0
+pi install git:git@github.com:devsvc/pi-credential-guard.git@v1.0.0
 ```
 
 包只装扩展；**规约与 Claude Code 的 deny 仍需运行 `scripts/install.sh`**（那是给其它 agent 用的，不属于 pi 包能力）。
@@ -82,7 +82,7 @@ pi install git:git@github.com:devsvc/pi-secret-guard.git@v1.0.0
 `bash` 在 Windows 上可能解析到 `C:\Windows\System32\bash.exe`（WSL 启动器）。此时 `$HOME` 是 `/home/<user>`，文件会装进 WSL 的 home，Windows 上的 agent 读不到，而且不会报错。判据只有一条：输出的路径是 `/c/Users/...`（Git Bash ✅）还是 `/mnt/c/...`（WSL ❌）。任何 PATH 下都确定可用的写法：
 
 ```powershell
-& "C:\Program Files\Git\bin\bash.exe" "C:\path\to\pi-secret-guard\scripts\install.sh"
+& "C:\Program Files\Git\bin\bash.exe" "C:\path\to\pi-credential-guard\scripts\install.sh"
 ```
 
 脚本已内置运行时自检：检测到 WSL 会直接中止并给出正确命令（确实要装在 WSL 里才设 `SECRET_GUARD_ALLOW_WSL=1`）。
@@ -141,7 +141,7 @@ npm publish                                        # publishConfig 已固定 npm
 ```
 
 然后到 npmjs 上配可信发布：包的 **Settings → Trusted Publisher → GitHub Actions**，
-填 Owner `devsvc`、Repository `pi-secret-guard`、Workflow filename `release.yml`，Environment 留空。
+填 Owner `devsvc`、Repository `pi-credential-guard`、Workflow filename `release.yml`，Environment 留空。
 
 以后发版：
 

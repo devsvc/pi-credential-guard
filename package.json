@@ -6,11 +6,11 @@
   "author": "devsvc <open.dev@outlook.com>",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/devsvc/pi-secret-guard.git"
+    "url": "git+https://github.com/devsvc/pi-credential-guard.git"
   },
-  "homepage": "https://github.com/devsvc/pi-secret-guard#readme",
+  "homepage": "https://github.com/devsvc/pi-credential-guard#readme",
   "bugs": {
-    "url": "https://github.com/devsvc/pi-secret-guard/issues"
+    "url": "https://github.com/devsvc/pi-credential-guard/issues"
   },
   "type": "module",
   "keywords": [
