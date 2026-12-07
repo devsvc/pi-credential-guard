@@ -64,6 +64,17 @@ jobs:
       - name: Run scripts-test
         run: bash tests/scripts-test.sh
 
+      # npm 的 OIDC 失败原因只打在 verbose/silly 日志里（且 Actions 日志接口需要鉴权），
+      # 所以先把两件关键事实做成公开 annotation：id-token 环境变量是否真的注入、workflow ref 长什么样。
+      - name: OIDC diagnostics
+        run: |
+          if [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] && [ -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+            echo "::notice title=OIDC::id-token 环境变量已注入（id-token: write 生效）"
+          else
+            echo "::error title=OIDC::缺少 ACTIONS_ID_TOKEN_REQUEST_URL/TOKEN，id-token: write 没生效"
+          fi
+          echo "::notice title=runtime::npm $(npm --version) / node $(node --version) / registry $(npm config get registry) / workflow ${GITHUB_WORKFLOW_REF}"
+
       - name: Publish
         if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry-run) }}
         run: |
@@ -78,12 +89,13 @@ jobs:
             exit 1
           fi
 
-          if npm publish --provenance --access public --tag latest 2>&1 | tee publish.log; then
+          # --loglevel=silly 是为了拿到 npm 内部 oidc 模块的诊断行；失败时只把带 oidc 的行公开，
+          # 那些行是 npm 自己脱敏过的（令牌只出现在 Authorization 头里，不会被这些行包含）。
+          if npm publish --provenance --access public --tag latest --loglevel=silly 2>&1 | tee publish.log; then
             echo "发布成功：$name@$version"
           else
-            # Actions 的日志接口需要鉴权，把关键行做成 annotation（公开可读）：
-            # 否则这里挂了只能靠人看 UI 才知道原因。
-            detail="$(grep -v '^npm notice' publish.log | tail -15 | tr '\n' ' ' | sed 's/%/%25/g')"
+            detail="$(grep -i 'oidc' publish.log | tail -8 | tr '\n' ' ' | sed 's/%/%25/g')"
+            [ -n "$detail" ] || detail="$(grep -v '^npm notice' publish.log | tail -8 | tr '\n' ' ' | sed 's/%/%25/g')"
             echo "::error title=npm publish 失败::$detail"
             exit 1
           fi
