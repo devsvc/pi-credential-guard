@@ -98,7 +98,7 @@ shellcheck --severity=warning scripts/*.sh tests/scripts-test.sh   # 可选，CI
 
 `tests/self-test.ts` 完全自包含：在临时目录造一份**合成**的 `.env`/`.env.example`/`.session`/环境变量（不是任何真实凭据），断言 121 项行为（放行正确姿势、各类拦截、输出脱敏、零凭据值时仍拦截、以及"不误伤"），跑完自动清理。不读你的项目，也不依赖 cwd。
 
-`tests/scripts-test.sh` 专盯安装/卸载脚本：标记块平衡时原位替换、缺 END 或标记颠倒时**跳过并不改动文件**且退出码非零、CRLF 也能识别；deny 规则方面验证"只删自己加的"（用户同名规则保留）、无变化重跑不新增备份、清单缺失时回退差集并警告。只在 bash 下跑（CI 的 ubuntu/macos 作业）。
+`tests/scripts-test.sh` 专盯安装/卸载脚本：标记块平衡时原位替换、缺 END 或标记颠倒时**跳过并不改动文件**且退出码非零、CRLF 也能识别；deny 规则方面验证"只删自己加的"（用户同名规则保留）、无变化重跑不新增备份、清单缺失时回退差集并警告。只在 bash 下跑：CI 里 ubuntu 每次推送都跑，macOS（BSD 工具链差异）每日定时跑（`.github/workflows/test-macos.yml`）——免费额度的 macOS runner 经常抢不到机器，放在 push 路径上会制造假红灯。
 
 装好后在 agent 里还可以用 `/secret-guard` 查看它加载了几个凭据值、来自哪些文件（不显示值）；一个都没加载到时它会把"脱敏与明文检测不会触发"直接写出来。
 

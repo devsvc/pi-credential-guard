@@ -1,5 +1,8 @@
 name: test
 
+# macOS 不在 push 路径上：免费额度下 macOS runner 经常抢不到机器
+# （`The job was not acquired by Runner of type hosted`），假红灯会把真问题埋掉。
+# BSD 环境（sed/ls/awk 差异）由 .github/workflows/test-macos.yml 每日定时跑。
 on:
   push:
     branches: [main, master]
@@ -13,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
         node: ["22"]
     steps:
       - uses: actions/checkout@v4
@@ -37,13 +40,8 @@ jobs:
         run: bash -n scripts/install.sh scripts/uninstall.sh scripts/check.sh tests/scripts-test.sh
 
   scripts-test:
-    name: scripts-test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        # 只在 POSIX runner 上跑：测试要在临时 HOME 里真的执行 install/uninstall
-        os: [ubuntu-latest, macos-latest]
+    name: scripts-test (ubuntu-latest)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -52,7 +50,6 @@ jobs:
         run: bash tests/scripts-test.sh
 
       - name: Shellcheck
-        if: runner.os == 'Linux'
         run: |
           if command -v shellcheck >/dev/null 2>&1; then
             shellcheck --severity=warning scripts/*.sh tests/scripts-test.sh

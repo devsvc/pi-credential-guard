@@ -1,0 +1,35 @@
+name: test-macos
+
+# macOS 覆盖单独成一个每日作业：
+#   - 免费额度的 macOS runner 在 push 路径上经常抢不到机器（`The job was not acquired by Runner
+#     of type hosted even after multiple attempts`），假红灯会把真实代码问题埋掉；
+#   - macOS 的价值是 BSD 工具链（sed/ls/awk）差异，晚一天发现是可接受的。
+# 想立刻验证，在 Actions 里手动 Run workflow。
+on:
+  schedule:
+    - cron: "0 19 * * *" # 每天 19:00 UTC = 北京时间 03:00
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: test (macos-latest)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run self-test
+        run: node --experimental-strip-types tests/self-test.ts
+
+      - name: Parse check
+        run: node --experimental-strip-types --check extensions/secret-guard.ts
+
+      - name: Shell syntax check
+        run: bash -n scripts/*.sh tests/scripts-test.sh
+
+      # BSD 的 sed -i / ls / awk 行为与 GNU 不同，install/uninstall 的回归主要靠这一条
+      - name: Run scripts-test
+        run: bash tests/scripts-test.sh
