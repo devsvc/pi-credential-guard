@@ -22,6 +22,7 @@
   ],
   "scripts": {
     "test": "node --experimental-strip-types tests/self-test.ts",
+    "test:scripts": "bash tests/scripts-test.sh",
     "check": "bash scripts/check.sh",
     "link": "bash scripts/install.sh --link"
   },

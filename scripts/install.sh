@@ -26,6 +26,26 @@ END="<!-- secret-guard:end -->"
 say() { printf '%s\n' "$*"; }
 warn() { printf '警告: %s\n' "$*" >&2; }
 
+# 标记块的行号：BEGIN 行、END 行（0 表示没有）。CRLF 当成同一种行处理，
+# 否则在 Windows 上编辑过的指令文件会被误判成“没有标记”。
+marker_lines() {
+	awk -v b="$BEGIN" -v e="$END" '
+		{ line = $0; sub(/\r$/, "", line) }
+		line == b && !b1 { b1 = NR }
+		line == e && !e1 { e1 = NR }
+		END { printf "%d %d\n", b1 + 0, e1 + 0 }
+	' "$1"
+}
+
+# 标记块能否安全原地替换：两端都在，且 END 在 BEGIN 之后。
+# 只看 BEGIN 就动手（并删到文件尾）会让“有 BEGIN 没 END”的用户文件丢掉后半截。
+block_replaceable() {
+	read -r b_line e_line <<<"$(marker_lines "$1")"
+	[ "$b_line" -gt 0 ] && [ "$e_line" -gt 0 ] && [ "$e_line" -ge "$b_line" ]
+}
+
+SKIPPED=0
+
 # ── 运行时自检：Windows 上的 bash 可能是 WSL 而不是 Git Bash ──────────────
 # WSL 的 $HOME 是 /home/<user>，装进去的文件 Windows 上的 agent 读不到。
 if [ -n "${WSL_DISTRO_NAME:-}" ] || grep -qi microsoft /proc/version 2>/dev/null; then
@@ -119,11 +139,17 @@ fi
 for f in "${TARGETS[@]}"; do
 	mkdir -p "$(dirname "$f")"
 	if [ -f "$f" ] && grep -qF "$BEGIN" "$f"; then
+		if ! block_replaceable "$f"; then
+			warn "$f 里有开始标记但结束标记缺失或顺序颠倒，已跳过、未改动该文件；把两个标记补全后重跑本脚本"
+			SKIPPED=$((SKIPPED + 1))
+			continue
+		fi
 		# 替换已有的块（升级路径）：删除 BEGIN..END 之间的内容再插入新块
 		TMP="$(mktemp)"
 		awk -v b="$BEGIN" -v e="$END" -v blk="$BLOCK" '
-			$0 == b { while ((getline line < blk) > 0) print line; skip = 1; next }
-			$0 == e { skip = 0; next }
+			{ line = $0; sub(/\r$/, "", line) }
+			line == b { while ((getline blkLine < blk) > 0) print blkLine; skip = 1; next }
+			line == e { skip = 0; next }
 			!skip { print }
 		' "$f" >"$TMP"
 		mv "$TMP" "$f"
@@ -137,6 +163,11 @@ for f in "${TARGETS[@]}"; do
 		say "✅ 规约已写入: $f"
 	fi
 done
+
+if [ "$SKIPPED" -gt 0 ]; then
+	warn "有 $SKIPPED 个指令文件因标记不平衡被跳过（未写入规约）；修复标记后重跑本脚本即可"
+	exit 1
+fi
 
 # ── 3. Claude Code deny 规则（合并）───────────────────────────────────────
 CLAUDE_SETTINGS="$HOME/.claude/settings.json"

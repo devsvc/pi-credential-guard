@@ -30,3 +30,32 @@ jobs:
       # （历史上两次踩过“注释里出现 */ 提前结束块注释”导致整个扩展加载失败）
       - name: Parse check
         run: node --experimental-strip-types --check extensions/secret-guard.ts
+
+      # 安装/卸载脚本是本项目唯一会改写用户文件的代码，至少先过一遍语法
+      - name: Shell syntax check
+        shell: bash
+        run: bash -n scripts/install.sh scripts/uninstall.sh scripts/check.sh tests/scripts-test.sh
+
+  scripts-test:
+    name: scripts-test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # 只在 POSIX runner 上跑：测试要在临时 HOME 里真的执行 install/uninstall
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      # 标记块不平衡时脚本不许删用户内容（install.sh / uninstall.sh 的回归）
+      - name: Run scripts-test
+        run: bash tests/scripts-test.sh
+
+      - name: Shellcheck
+        if: runner.os == 'Linux'
+        run: |
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck --severity=warning scripts/*.sh tests/scripts-test.sh
+          else
+            echo "shellcheck 不可用，跳过"
+          fi

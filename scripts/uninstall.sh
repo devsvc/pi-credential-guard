@@ -22,6 +22,24 @@ END="<!-- secret-guard:end -->"
 say() { printf '%s\n' "$*"; }
 warn() { printf '警告: %s\n' "$*" >&2; }
 
+# 标记块的行号：BEGIN 行、END 行（0 表示没有），CRLF 视为同一种行。
+marker_lines() {
+	awk -v b="$BEGIN" -v e="$END" '
+		{ line = $0; sub(/\r$/, "", line) }
+		line == b && !b1 { b1 = NR }
+		line == e && !e1 { e1 = NR }
+		END { printf "%d %d\n", b1 + 0, e1 + 0 }
+	' "$1"
+}
+
+# 标记块能否安全移除：两端都在，且 END 在 BEGIN 之后——否则会把文件尾当成我们的块删掉。
+block_removable() {
+	read -r b_line e_line <<<"$(marker_lines "$1")"
+	[ "$b_line" -gt 0 ] && [ "$e_line" -gt 0 ] && [ "$e_line" -ge "$b_line" ]
+}
+
+SKIPPED=0
+
 # ── 运行时自检：WSL 的 $HOME 与 Windows agent 读的不是同一地方 ──
 if [ -n "${WSL_DISTRO_NAME:-}" ] || grep -qi microsoft /proc/version 2>/dev/null; then
 	warn "当前是 WSL 的 bash（不是 Git Bash/MSYS）；若当初是装到 Windows 的 home，这里什么也找不到。"
@@ -70,10 +88,16 @@ for f in "${TARGETS[@]}"; do
 		fi
 		continue
 	fi
+	if ! block_removable "$f"; then
+		warn "$f 里有开始标记但结束标记缺失或顺序颠倒，已跳过、未改动该文件（避免误删你的内容）"
+		SKIPPED=$((SKIPPED + 1))
+		continue
+	fi
 	TMP="$(mktemp)"
 	awk -v b="$BEGIN" -v e="$END" '
-		$0 == b { skip = 1; next }
-		$0 == e { skip = 0; next }
+		{ line = $0; sub(/\r$/, "", line) }
+		line == b { skip = 1; next }
+		line == e { skip = 0; next }
 		!skip { print }
 	' "$f" >"$TMP"
 	mv "$TMP" "$f"
@@ -85,6 +109,11 @@ for f in "${TARGETS[@]}"; do
 		say "🗑  已移除规约块: $f"
 	fi
 done
+
+if [ "$SKIPPED" -gt 0 ]; then
+	warn "有 $SKIPPED 个指令文件因标记不平衡被跳过（未移除规约）；修复标记后重跑本脚本即可"
+	exit 1
+fi
 
 # ── 3. Claude Code deny 规则 ──────────────────────────────────────────────
 CLAUDE_SETTINGS="$HOME/.claude/settings.json"
