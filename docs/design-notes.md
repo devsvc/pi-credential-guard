@@ -53,12 +53,13 @@ git diff 4635b4d..HEAD          # HEAD 被当成 head 命令
 
 > 方法论：先用日志定位"哪条正则命中了什么"，再动规则；不要凭感觉改。回放脚本思路 —— 从会话 JSONL 里取出被拦调用的参数，用新版规则函数重判。
 
-## 两处非显而易见的坑
+## 几处非显而易见的坑
 
 1. **注释里的 `*/` 会打死整个扩展**。`/proc/*/environ`、`sed 's/=.*//'` 写进块注释会提前结束注释，导致语法错误、扩展整体加载失败 —— 而这种失败在 agent 侧表现为"护栏悄悄不生效"。CI 里有一条 `node --check extensions/secret-guard.ts` 专门盯这个。
 2. **脱敏必须发生在写入会话记录之前**。扩展用 `tool_result` 钩子（pi 在把工具结果落盘前调用），所以替换后的 `***` 才是被持久化的内容；只在前端隐藏是没用的。
 
    补充（确认于 2026-12）：落盘链路是 `_afterToolCall` → `emitToolResult`（扩展钩子）→ `createToolResultMessage`（`role: "toolResult"`，带 `details`）→ `sessionManager.appendMessage` → `_persist` 的 `JSON.stringify(entry)`。也就是说 **`details` 同样会原样进 `session.jsonl`**，所以 `content`/`structuredContent`/`details` 三处都得脱敏；内置 bash 工具的 `details` 只是 `truncation` + `fullOutputPath`，真正的风险在把正文塞进 `details` 的 MCP/扩展工具与错误文本。pi 自带一个 `createRedactor`，但它只用于遥测/诊断载荷，与会话持久化无关。
+3. **`npm publish` 返回 0 ≠ 立刻能从 registry 查到**。registry 是异步索引的，npm 自己会提示 “Your package is being processed and may take a few minutes to become available”；发布后立刻查版本端点会 404。回查必须做**有上限的轮询**（`release.yml` 里 20 次 × 15s，直接问 `registry.npmjs.org/<name>/<version>` 绕过 npm 的 packument 缓存），否则 CI 会把一次成功的发布判成失败（2026-12-09 的 1.0.2 就是这样误报的）。
 
 ## 有意保留的不对称
 

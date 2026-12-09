@@ -92,13 +92,24 @@ jobs:
           # --loglevel=silly 是为了拿到 npm 内部 oidc 模块的诊断行；失败时只把带 oidc 的行公开，
           # 那些行是 npm 自己脱敏过的（令牌只出现在 Authorization 头里，不会被这些行包含）。
           if npm publish --provenance --access public --tag latest --loglevel=silly 2>&1 | tee publish.log; then
-            # npm publish 返回 0 不等于“已经在 registry 上”：暂存发布（staged）也会返回成功。
-            # 所以发布后再查一次，结果公开成 annotation，不看日志也能确认。
-            confirmed="$(npm view "$name@$version" version 2>/dev/null || true)"
+            # npm publish 返回 0 不等于“马上就能在 registry 上查到”：registry 是异步索引的，
+            # npm 自己会提示 “may take a few minutes to become available”。所以这里做有上限的轮询，
+            # 而不是立即判定失败；直接用 registry 的版本端点查（绕过 npm 自己的 packument 缓存）。
+            confirmed=""
+            waited=0
+            for _attempt in $(seq 1 20); do
+              if curl -fsS -H 'Cache-Control: no-cache' --max-time 15 "https://registry.npmjs.org/${name}/${version}" >/dev/null 2>&1; then
+                confirmed="$version"
+                break
+              fi
+              waited=$((waited + 15))
+              echo "registry 还没显示 ${name}@${version}，${waited}s 后再查"
+              sleep 15
+            done
             if [ -n "$confirmed" ]; then
-              echo "::notice title=published::$name@$confirmed 已在 registry 可见"
+              echo "::notice title=published::${name}@${confirmed} 已在 registry 可见（等待约 ${waited}s）"
             else
-              echo "::error title=published but invisible::npm publish 返回 0，但 npm view $name@$version 查不到；可能是 staged 发布（需批准）或发到了别的 registry"
+              echo "::error title=published but invisible::npm publish 返回 0，但 ${waited}s 内 https://registry.npmjs.org/${name}/${version} 一直 404；可能是 staged 发布（需批准）或发到了别的 registry"
               exit 1
             fi
           else
