@@ -1,6 +1,6 @@
 {
   "name": "pi-credential-guard",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "A pi extension that keeps credentials out of the agent's context: blocks reading secret files, dumping environment variables, and pasting credential values; redacts them from tool output. Ships matching rules for Codex, opencode and Claude Code.",
   "license": "MIT",
   "author": "devsvc <open.dev@outlook.com>",
