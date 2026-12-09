@@ -55,7 +55,18 @@ factory({
 } as any);
 
 const notifications: string[] = [];
-const ctxFor = (cwd: string) => ({ cwd, hasUI: true, ui: { notify: (m: string) => notifications.push(m) } }) as any;
+const notificationLevels: string[] = [];
+const ctxFor = (cwd: string) =>
+	({
+		cwd,
+		hasUI: true,
+		ui: {
+			notify: (message: string, level?: string) => {
+				notifications.push(message);
+				notificationLevels.push(level ?? "info");
+			},
+		},
+	}) as any;
 const ctx = ctxFor(projectDir);
 
 const results: string[] = [];
@@ -332,6 +343,11 @@ check("缓存有上界（≤ 8）", __internals.cacheSize() <= 8, `size=${__inte
 {
 	const bareDir = join(root, "bare", "src");
 	mkdirSync(bareDir, { recursive: true });
+	/* 另一种情形：找到了 .env，但键名都不像凭据 */
+	const oddDir = join(root, "bare-env", "src");
+	mkdirSync(oddDir, { recursive: true });
+	writeFileSync(join(root, "bare-env", ".env"), "DEMO_USERNAME=someone\nDEMO_PLAIN=hello\n");
+
 	/* 把 process.env 里所有“键名像凭据”的项临时摘掉，模拟新机器 / 干净容器 */
 	const saved: Array<[string, string | undefined]> = [];
 	for (const key of Object.keys(process.env)) {
@@ -349,13 +365,29 @@ check("缓存有上界（≤ 8）", __internals.cacheSize() <= 8, `size=${__inte
 	check("零凭据值：env 仍拦截", (await bareCall("bash", { command: "env" }))?.block === true);
 	check("零凭据值：printenv 仍拦截", (await bareCall("bash", { command: "printenv" }))?.block === true);
 	check("零凭据值：普通命令放行", (await bareCall("bash", { command: "ls -la" })) === undefined);
+
+	const zeroNotices = () => notifications.slice(before).filter((message) => message.includes("secret-guard 已就位"));
 	check(
-		"零凭据值：明确告知脱敏不生效",
-		notifications.slice(before).some((message) => message.includes("未加载到任何凭据值")),
+		"零凭据值：说的是“本轮不脱敏”而不是报错",
+		zeroNotices().some((message) => message.includes("不会把输出里的凭据值替换成 ***")),
+	);
+	check("零凭据值：提示里没有 .env 时说明搜索范围", zeroNotices().some((message) => message.includes("没有 .env")));
+	check("零凭据值：提示只发一次", zeroNotices().length === 1);
+	const zeroIndex = notifications.findIndex((message) => message.includes("secret-guard 已就位"));
+	check("零凭据值：提示是 info 级（不当成故障）", notificationLevels[zeroIndex] === "info");
+
+	/* 找到了 .env 但里面没有像凭据的键——这才是值得人看一眼的情形 */
+	__internals.resetNoSecretsWarning();
+	const oddBefore = notifications.length;
+	await (handlers["tool_call"] as any)({ toolName: "bash", input: { command: "ls" } }, ctxFor(oddDir));
+	const oddNotices = notifications.slice(oddBefore).filter((message) => message.includes("secret-guard 已就位"));
+	check(
+		"零凭据值（有 .env 但没凭据键）：说清找到了几个 .env",
+		oddNotices.some((message) => message.includes("找到了 1 个 .env")),
 	);
 	check(
-		"零凭据值：提示只发一次",
-		notifications.slice(before).filter((message) => message.includes("未加载到任何凭据值")).length === 1,
+		"零凭据值（有 .env 但没凭据键）：仍说清本轮不脱敏",
+		oddNotices.some((message) => message.includes("不会把输出里的凭据值替换成 ***")),
 	);
 
 	for (const [key, value] of saved) if (value !== undefined) process.env[key] = value;

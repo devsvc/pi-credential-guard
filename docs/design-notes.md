@@ -79,6 +79,8 @@ git diff 4635b4d..HEAD          # HEAD 被当成 head 命令
 
 原来是 `if (values.length === 0) return undefined`——新机器、干净容器、CI 里（没有 `.env`、环境变量里也没有凭据键）整个 `tool_call` 直接返回，连 `read ~/.ssh/id_rsa` 都放行。现在只有依赖"知道值"的两件事（明文入参、输出脱敏）受此影响；路径类与命令类规则无条件执行。`warnedNoSecrets` 保证提示只发一次。
 
+提示文案后来又调过一轮：最初那句“未加载到任何凭据值…确认 .env 是否在 cwd 或上 3 层”会在**每个新会话开头**出现（这个仓库本来就没有 `.env`），读起来像故障。现在分成两种说法、降为 `info`：什么都没找到时说明“放一份 `.env` 就会自动接管”；找到了 `.env` 却没识别出凭据键时，说清“找到了几个、键名不像凭据”——后者才是真正值得看一眼的情形。
+
 ### `tee` 是另一条落盘通道
 
 `writesSecretVarToFile` 只认 `>` / `>>`，而 `commandSegments` 按 `|` 切句，所以 `echo $DB_PASSWORD | tee f` 变量与 `tee` 落在两个片段里，两个条件都不成立。新增 `pipesSecretVarToTee`：按 `; && || 换行` 切管道、管道内再按 `|` 切段，只有同一管道里 `tee` 左边的段出现已知凭据变量才拦（`tee /dev/null` 与 `echo hi | tee f` 放行）。

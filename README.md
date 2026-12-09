@@ -62,7 +62,7 @@ bash ~/pi-credential-guard/scripts/install.sh
 > ```bash
 > npm run link    # = bash scripts/install.sh --link
 > npm run check   # 一致 / 已断开 / 未安装
-> npm test        # 121 项自检
+> npm test        # 125 项自检
 > npm run test:scripts   # 38 项安装/卸载脚本回归
 > ```
 
@@ -96,7 +96,7 @@ npm run check         # bash scripts/check.sh，判断本机安装是否与仓�
 shellcheck --severity=warning scripts/*.sh tests/scripts-test.sh   # 可选，CI 在 ubuntu 上跑这一步
 ```
 
-`tests/self-test.ts` 完全自包含：在临时目录造一份**合成**的 `.env`/`.env.example`/`.session`/环境变量（不是任何真实凭据），断言 121 项行为（放行正确姿势、各类拦截、输出脱敏、零凭据值时仍拦截、以及"不误伤"），跑完自动清理。不读你的项目，也不依赖 cwd。
+`tests/self-test.ts` 完全自包含：在临时目录造一份**合成**的 `.env`/`.env.example`/`.session`/环境变量（不是任何真实凭据），断言 125 项行为（放行正确姿势、各类拦截、输出脱敏、零凭据值时仍拦截、以及"不误伤"），跑完自动清理。不读你的项目，也不依赖 cwd。
 
 `tests/scripts-test.sh` 专盯安装/卸载脚本：标记块平衡时原位替换、缺 END 或标记颠倒时**跳过并不改动文件**且退出码非零、CRLF 也能识别；deny 规则方面验证"只删自己加的"（用户同名规则保留）、无变化重跑不新增备份、清单缺失时回退差集并警告。只在 bash 下跑：CI 里 ubuntu 每次推送都跑，macOS（BSD 工具链差异）每日定时跑（`.github/workflows/test-macos.yml`）——免费额度的 macOS runner 经常抢不到机器，放在 push 路径上会制造假红灯。
 
@@ -107,7 +107,7 @@ shellcheck --severity=warning scripts/*.sh tests/scripts-test.sh   # 可选，CI
 护栏挡的是"手滑与顺手"，不是"故意绕过"：
 
 - 识别靠启发式：**文件名像凭据**、或**变量名里凭据词成段/成后缀**。`ZENTAO_XXX=密码` 这种名字认不出，把密码另存成 `notes.txt` 也认不出。
-- **路径类与命令类规则不依赖"知道值"**：即使没找到任何 `.env`、环境变量里也没有凭据键，`read .env`、`cat .env`、`env` 照样拦；但"明文入参检测"与"输出脱敏"需要知道值，此时不会触发（首次拦截和 `/secret-guard` 都会提示）。
+- **路径类与命令类规则不依赖"知道值"**：即使没找到任何 `.env`、环境变量里也没有凭据键，`read .env`、`cat .env`、`env` 照样拦；但"明文入参检测"与"输出脱敏"需要知道值。这种情形下每个会话开头会给**一条 info 提示**（不是告警）说明"本轮不会把输出里的凭据值替换成 `***`"，具体原因分两种：没有 `.env`；或找到了 `.env` 但里面没有像凭据的键名。`/secret-guard` 随时可查详情。
 - 值短于 6 字符、或等于 `true`/`false`/`changeme` 之类占位值时不脱敏（避免大面积误伤）。
 - 单变量引用（`$VAR`、`$env:VAR`）放行 —— 那是被鼓励的用法，值靠输出脱敏兜底。
 - “整份打印”看的是命令位置：引号/heredoc 里嵌套的命令不解析（`sh -c "cat .env"`、`bash -lc 'cat .env'` 不会被拦）；自定义包装脚本同此。

@@ -212,22 +212,50 @@ function processEnvSecrets(): string[] {
 
 /** 返回当前应视为凭据的全部值：.env + 系统环境变量（.env 变化后自动刷新；任何异常都不让调用方崩掉） */
 function secretValues(cwd: unknown): string[] {
-	const collected = envFileSecrets(cwd);
+	return secretValuesFrom(envFileData(cwd));
+}
+
+/** 把 .env 里的值与进程环境里的凭据值合并（调用方已经有了 .env 数据时用这个，避免二次走盘） */
+function secretValuesFrom(data: { values: string[] }): string[] {
+	const collected = [...data.values];
 	for (const value of processEnvSecrets()) if (!collected.includes(value)) collected.push(value);
 	// 长值优先替换，避免短值是长值子串时的漏网
 	return collected.sort((a, b) => b.length - a.length);
 }
 
-/** .env 里的凭据值 + 已知凭据变量名（按 mtime 缓存，$CACHE_LIMIT 条为上限的 LRU） */
-function envFileData(cwd: unknown): { values: string[]; keys: string[] } {
+/**
+ * “这一轮没有可用凭据值”的提示文案。
+ * 两件事要分开说：
+ *   - 什么都没有（没 .env、环境变量也没有凭据键）：本来就没东西可护，不是故障；
+ *   - 找到了 .env 但里面没有像凭据的键：这才是需要人看一眼的情形（键名可能写成了 ZENTAO_XXX）。
+ */
+function noSecretsNotice(foundEnvFiles: number): string {
+	const hint = "输入 /secret-guard 可查看详情。";
+	const base = "secret-guard 已就位：按文件名与命令的拦截照常生效。";
+	if (foundEnvFiles === 0)
+		return (
+			base +
+			"这个目录及上 3 层没有 .env，环境变量里也没有凭据键，所以这一轮不会把输出里的凭据值替换成 ***；" +
+			`放一份 .env 就会自动接管。${hint}`
+		);
+	return (
+		base +
+		`找到了 ${foundEnvFiles} 个 .env，但键名都不像凭据（需含 pass / secret / token / key / auth 之类），` +
+		`所以这一轮不会把输出里的凭据值替换成 ***。${hint}`
+	);
+}
+
+/** .env 里的凭据值 + 已知凭据变量名 + 实际读到的 .env 路径（按 mtime 缓存，$CACHE_LIMIT 条为上限的 LRU） */
+function envFileData(cwd: unknown): { values: string[]; keys: string[]; files: string[] } {
 	const base = typeof cwd === "string" && cwd.length > 0 ? cwd : process.cwd();
 	const values: string[] = [];
 	const keys: string[] = [];
+	const found: string[] = [];
 	let files: string[];
 	try {
 		files = envFileCandidates(base);
 	} catch {
-		return { values, keys };
+		return { values, keys, files: found };
 	}
 	for (const path of files) {
 		if (!existsSync(path)) continue;
@@ -240,10 +268,11 @@ function envFileData(cwd: unknown): { values: string[]; keys: string[] } {
 		const cached = caches.get(path);
 		const entry: Cache = cached && cached.mtimeMs === mtimeMs ? cached : { path, mtimeMs, ...parseEnvFile(path) };
 		rememberCache(entry);
+		found.push(path);
 		for (const value of entry.values) if (!values.includes(value)) values.push(value);
 		for (const key of entry.keys) if (!keys.includes(key)) keys.push(key);
 	}
-	return { values, keys };
+	return { values, keys, files: found };
 }
 
 /** .env 里的凭据值 */
@@ -544,15 +573,12 @@ function redactDeep(value: unknown, values: string[], depth = 0): unknown {
 export default function (pi: ExtensionAPI) {
 	pi.on("tool_call", async (event, ctx) => {
 		/* 路径类与命令类规则不依赖“知道值”，所以不能因为 values 为空就整体返回 */
-		const values = secretValues(ctx.cwd);
+		const envData = envFileData(ctx.cwd);
+		const values = secretValuesFrom(envData);
 		if (values.length === 0 && !warnedNoSecrets) {
 			warnedNoSecrets = true;
-			if (ctx.hasUI)
-				ctx.ui.notify(
-					"secret-guard 未加载到任何凭据值：路径类与命令类规则仍在生效，但输出脱敏与“明文入参”检测不会触发。" +
-						"确认项目的 .env 在当前目录或上 3 层，或环境变量里存在凭据键。",
-					"warning",
-				);
+			/* 一次会话只提示一次；说白了是“本轮不会脱敏”，不是故障，所以用 info */
+			if (ctx.hasUI) ctx.ui.notify(noSecretsNotice(envData.files.length), "info");
 		}
 
 		const input = (event.input ?? {}) as Record<string, unknown>;
@@ -661,7 +687,7 @@ export default function (pi: ExtensionAPI) {
 			lines.push(`系统环境变量：${fromEnv.length} 个凭据值`);
 			if (values.length === 0)
 				lines.push(
-					"⚠️ 未加载到任何凭据值：路径类与命令类规则仍生效，但输出脱敏与“明文入参”检测不会触发。",
+					"ℹ️ 这一轮没有可用的凭据值：按文件名与命令的拦截照常生效，输出里不会把凭据值替换成 ***。",
 				);
 			ctx.ui.notify(`secret-guard 生效中，共 ${values.length} 个凭据值：\n${lines.join("\n")}`, "info");
 		},
@@ -683,6 +709,10 @@ export const __internals = {
 	showsOnlyKeys,
 	pipesSecretVarToTee,
 	cacheSize: () => caches.size,
+	/* 自检需要在一个进程里分别验两种“零凭据值”文案，所以允许重置“只提示一次”的标记 */
+	resetNoSecretsWarning: () => {
+		warnedNoSecrets = false;
+	},
 	looksLikeDumpOfSecretFile,
 	dumpsEnvironment,
 	writesSecretVarToFile,
